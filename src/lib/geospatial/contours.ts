@@ -1,0 +1,273 @@
+import type { ContourLine, ContourSettings, TerrainDataset } from '../../types/photogrammetry';
+import { sampleTerrainElevation } from './terrainEngine';
+
+interface Segment {
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
+}
+
+/**
+ * Extracts real iso-elevation contour polylines using Marching Squares at the user's
+ * specified contour interval (intervalM) and grid resolution (resolutionM), then
+ * chains adjacent segments into continuous polylines and applies Chaikin/Laplacian smoothing.
+ */
+export function generateContours(
+  terrain: TerrainDataset,
+  settings: ContourSettings
+): ContourLine[] {
+  const interval = Math.max(0.1, settings.intervalM);
+  const resolution = Math.max(0.5, Math.min(20, settings.resolutionM));
+  const majorEvery = Math.max(1, Math.round(settings.majorIndexEvery));
+
+  const cols = Math.max(8, Math.min(260, Math.round(terrain.widthM / resolution) + 1));
+  const rows = Math.max(8, Math.min(260, Math.round(terrain.depthM / resolution) + 1));
+
+  // Resample terrain grid at the user's exact contour resolution
+  const grid = new Float32Array(cols * rows);
+  const xs = new Float32Array(cols);
+  const zs = new Float32Array(rows);
+
+  for (let c = 0; c < cols; c++) {
+    xs[c] = -terrain.widthM / 2 + (c / (cols - 1)) * terrain.widthM;
+  }
+  for (let r = 0; r < rows; r++) {
+    zs[r] = -terrain.depthM / 2 + (r / (rows - 1)) * terrain.depthM;
+  }
+
+  let minAbs = Infinity;
+  let maxAbs = -Infinity;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const h = terrain.baseElevationM + sampleTerrainElevation(terrain, xs[c], zs[r]);
+      grid[r * cols + c] = h;
+      if (h < minAbs) minAbs = h;
+      if (h > maxAbs) maxAbs = h;
+    }
+  }
+
+  const startLevel = Math.ceil(minAbs / interval) * interval;
+  const contours: ContourLine[] = [];
+
+  for (let level = startLevel; level <= maxAbs; level += interval) {
+    const levelRounded = Number(level.toFixed(4));
+    const idxNumber = Math.round(levelRounded / interval);
+    const isMajor = idxNumber % majorEvery === 0;
+
+    const segments: Segment[] = [];
+
+    for (let r = 0; r < rows - 1; r++) {
+      const z0 = zs[r];
+      const z1 = zs[r + 1];
+      for (let c = 0; c < cols - 1; c++) {
+        const x0 = xs[c];
+        const x1 = xs[c + 1];
+
+        const v0 = grid[r * cols + c]; // TL
+        const v1 = grid[r * cols + (c + 1)]; // TR
+        const v2 = grid[(r + 1) * cols + (c + 1)]; // BR
+        const v3 = grid[(r + 1) * cols + c]; // BL
+
+        let mask = 0;
+        if (v0 >= levelRounded) mask |= 8;
+        if (v1 >= levelRounded) mask |= 4;
+        if (v2 >= levelRounded) mask |= 2;
+        if (v3 >= levelRounded) mask |= 1;
+
+        if (mask === 0 || mask === 15) continue;
+
+        const interp = (a: number, b: number) => {
+          const denom = b - a;
+          if (Math.abs(denom) < 1e-7) return 0.5;
+          return Math.max(0, Math.min(1, (levelRounded - a) / denom));
+        };
+
+        // Edge points: Top (0), Right (1), Bottom (2), Left (3)
+        const top = { x: x0 + interp(v0, v1) * (x1 - x0), z: z0 };
+        const right = { x: x1, z: z0 + interp(v1, v2) * (z1 - z0) };
+        const bottom = { x: x0 + interp(v3, v2) * (x1 - x0), z: z1 };
+        const left = { x: x0, z: z0 + interp(v0, v3) * (z1 - z0) };
+
+        const addSeg = (p: { x: number; z: number }, q: { x: number; z: number }) => {
+          segments.push({ x1: p.x, z1: p.z, x2: q.x, z2: q.z });
+        };
+
+        switch (mask) {
+          case 1:
+          case 14:
+            addSeg(left, bottom);
+            break;
+          case 2:
+          case 13:
+            addSeg(bottom, right);
+            break;
+          case 3:
+          case 12:
+            addSeg(left, right);
+            break;
+          case 4:
+          case 11:
+            addSeg(top, right);
+            break;
+          case 5: {
+            const center = (v0 + v1 + v2 + v3) * 0.25;
+            if (center >= levelRounded) {
+              addSeg(left, top);
+              addSeg(bottom, right);
+            } else {
+              addSeg(left, bottom);
+              addSeg(top, right);
+            }
+            break;
+          }
+          case 6:
+          case 9:
+            addSeg(top, bottom);
+            break;
+          case 7:
+          case 8:
+            addSeg(left, top);
+            break;
+          case 10: {
+            const center = (v0 + v1 + v2 + v3) * 0.25;
+            if (center >= levelRounded) {
+              addSeg(left, bottom);
+              addSeg(top, right);
+            } else {
+              addSeg(left, top);
+              addSeg(bottom, right);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    // Chain adjacent segments into continuous polylines
+    const polylines = chainSegments(segments);
+    for (const poly of polylines) {
+      if (poly.length < Math.max(2, settings.minVertices)) continue;
+      const smoothed = smoothPolyline(poly, settings.smoothingPasses);
+      contours.push({
+        elevationM: levelRounded,
+        isMajor,
+        points: smoothed,
+      });
+    }
+  }
+
+  return contours;
+}
+
+function keyPt(x: number, z: number): string {
+  return `${Math.round(x * 100)},${Math.round(z * 100)}`;
+}
+
+function chainSegments(segments: Segment[]): { x: number; z: number }[][] {
+  if (segments.length === 0) return [];
+  const adj = new Map<string, number[]>();
+
+  const register = (k: string, idx: number) => {
+    const arr = adj.get(k);
+    if (arr) arr.push(idx);
+    else adj.set(k, [idx]);
+  };
+
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    register(keyPt(s.x1, s.z1), i);
+    register(keyPt(s.x2, s.z2), i);
+  }
+
+  const used = new Uint8Array(segments.length);
+  const chains: { x: number; z: number }[][] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const s = segments[i];
+    const chain: { x: number; z: number }[] = [
+      { x: s.x1, z: s.z1 },
+      { x: s.x2, z: s.z2 },
+    ];
+
+    // Extend forward
+    let growing = true;
+    while (growing) {
+      growing = false;
+      const tail = chain[chain.length - 1];
+      const candidates = adj.get(keyPt(tail.x, tail.z));
+      if (!candidates) break;
+      for (const ci of candidates) {
+        if (used[ci]) continue;
+        used[ci] = 1;
+        const ns = segments[ci];
+        const kTail = keyPt(tail.x, tail.z);
+        if (keyPt(ns.x1, ns.z1) === kTail) {
+          chain.push({ x: ns.x2, z: ns.z2 });
+        } else {
+          chain.push({ x: ns.x1, z: ns.z1 });
+        }
+        growing = true;
+        break;
+      }
+    }
+
+    // Extend backward
+    growing = true;
+    while (growing) {
+      growing = false;
+      const head = chain[0];
+      const candidates = adj.get(keyPt(head.x, head.z));
+      if (!candidates) break;
+      for (const ci of candidates) {
+        if (used[ci]) continue;
+        used[ci] = 1;
+        const ns = segments[ci];
+        const kHead = keyPt(head.x, head.z);
+        if (keyPt(ns.x1, ns.z1) === kHead) {
+          chain.unshift({ x: ns.x2, z: ns.z2 });
+        } else {
+          chain.unshift({ x: ns.x1, z: ns.z1 });
+        }
+        growing = true;
+        break;
+      }
+    }
+
+    chains.push(chain);
+  }
+
+  return chains;
+}
+
+function smoothPolyline(
+  pts: { x: number; z: number }[],
+  passes: number
+): { x: number; z: number }[] {
+  let current = pts;
+  const closed =
+    pts.length > 3 &&
+    Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].z - pts[pts.length - 1].z) < 0.05;
+
+  for (let p = 0; p < Math.min(3, passes); p++) {
+    if (current.length < 3) break;
+    const next: { x: number; z: number }[] = [];
+    for (let i = 0; i < current.length; i++) {
+      if (!closed && (i === 0 || i === current.length - 1)) {
+        next.push(current[i]);
+        continue;
+      }
+      const prev = current[(i - 1 + current.length) % current.length];
+      const curr = current[i];
+      const nxt = current[(i + 1) % current.length];
+      next.push({
+        x: prev.x * 0.22 + curr.x * 0.56 + nxt.x * 0.22,
+        z: prev.z * 0.22 + curr.z * 0.56 + nxt.z * 0.22,
+      });
+    }
+    current = next;
+  }
+  return current;
+}

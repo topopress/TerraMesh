@@ -1,0 +1,521 @@
+import React, { useRef, useState } from 'react';
+import {
+  Box,
+  CheckCircle2,
+  Cpu,
+  Download,
+  FileCode2,
+  GitBranch,
+  ImagePlus,
+  Layers,
+  Mountain,
+  Terminal,
+} from 'lucide-react';
+import type {
+  CameraIntrinsics,
+  ContourLine,
+  ContourSettings,
+  CRSDefinition,
+  DroneImage,
+  GPUInfo,
+  GroundControlPoint,
+  LocalSiteCalibration,
+  RollingShutterState,
+  StepCompletion,
+  TerrainDataset,
+  UnitSystem,
+} from '../types/photogrammetry';
+import { METERS_TO_US_FT } from '../lib/geospatial/crsDatabase';
+import { exportPointCloudToLAS } from '../lib/exporters/lasExporter';
+import { exportMeshToSLPK } from '../lib/exporters/slpkExporter';
+import { exportContoursToDXF } from '../lib/exporters/dxfExporter';
+import {
+  exportOrthomosaicToGeoTIFF,
+  exportOrthomosaicToJpgAndJgw,
+} from '../lib/exporters/geotiffExporter';
+import { triggerFileDownload } from '../lib/exporters/orthoExporter';
+
+interface ExportAndBuildViewProps {
+  terrain: TerrainDataset;
+  images: DroneImage[];
+  gcps: GroundControlPoint[];
+  contours: ContourLine[];
+  contourSettings: ContourSettings;
+  onChangeContourSettings: (next: ContourSettings) => void;
+  activeCRS: CRSDefinition;
+  siteCalibration: LocalSiteCalibration;
+  camera: CameraIntrinsics;
+  rollingShutter: RollingShutterState;
+  unitSystem: UnitSystem;
+  gpuInfo: GPUInfo;
+  completedSteps: StepCompletion;
+  onUploadDroneFiles: (files: FileList) => void;
+}
+
+export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
+  terrain,
+  images,
+  gcps,
+  contours,
+  contourSettings,
+  onChangeContourSettings,
+  activeCRS,
+  siteCalibration,
+  camera,
+  rollingShutter,
+  unitSystem,
+  gpuInfo,
+  completedSteps,
+  onUploadDroneFiles,
+}) => {
+  const [busyExport, setBusyExport] = useState<string | null>(null);
+  const [lastExportMsg, setLastExportMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const announce = (msg: string) => {
+    setLastExportMsg(msg);
+    window.setTimeout(() => setLastExportMsg(null), 5000);
+  };
+
+  const handleExportLAS = () => {
+    setBusyExport('las');
+    window.setTimeout(() => {
+      try {
+        const blob = exportPointCloudToLAS(terrain, activeCRS, siteCalibration);
+        const filename = `terramesh_pointcloud_${activeCRS.epsg.replace(':', '_')}.las`;
+        triggerFileDownload(blob, filename);
+        announce(
+          `Exported ${terrain.pointCloudCount.toLocaleString()} RGB classified points to ${filename} (${(
+            blob.size /
+            1024 /
+            1024
+          ).toFixed(2)} MB).`
+        );
+      } finally {
+        setBusyExport(null);
+      }
+    }, 30);
+  };
+
+  const handleExportSLPK = async () => {
+    setBusyExport('slpk');
+    try {
+      const blob = await exportMeshToSLPK(terrain, activeCRS);
+      const filename = `terramesh_3d_mesh.slpk`;
+      triggerFileDownload(blob, filename);
+      announce(
+        `Exported ESRI I3S 1.7 Scene Layer Package ${filename} (${(blob.size / 1024 / 1024).toFixed(
+          2
+        )} MB).`
+      );
+    } finally {
+      setBusyExport(null);
+    }
+  };
+
+  const handleExportDXF = () => {
+    setBusyExport('dxf');
+    window.setTimeout(() => {
+      try {
+        const blob = exportContoursToDXF(
+          contours,
+          terrain,
+          activeCRS,
+          contourSettings.includeLabels,
+          siteCalibration
+        );
+        const filename = `terramesh_contours_${contourSettings.intervalM}m.dxf`;
+        triggerFileDownload(blob, filename);
+        announce(
+          `Exported ${contours.length} 3D contour polylines (interval ${contourSettings.intervalM}m, resolution ${contourSettings.resolutionM}m) to ${filename}.`
+        );
+      } finally {
+        setBusyExport(null);
+      }
+    }, 30);
+  };
+
+  const handleExportGeoTIFF = () => {
+    setBusyExport('geotiff');
+    window.setTimeout(() => {
+      try {
+        const blob = exportOrthomosaicToGeoTIFF(
+          terrain,
+          activeCRS,
+          'rgb',
+          siteCalibration,
+          images
+        );
+        const filename = `terramesh_orthomosaic_alpha_${activeCRS.epsg.replace(':', '_')}.tif`;
+        triggerFileDownload(blob, filename);
+        announce(
+          `Exported transparent RGBA GeoTIFF (${(blob.size / 1024 / 1024).toFixed(
+            2
+          )} MB) with embedded ${activeCRS.epsg} spatial reference tags.`
+        );
+      } finally {
+        setBusyExport(null);
+      }
+    }, 30);
+  };
+
+  const handleExportJpgJgw = async () => {
+    setBusyExport('jpg');
+    try {
+      const { jpgBlob, jgwText } = await exportOrthomosaicToJpgAndJgw(
+        terrain,
+        activeCRS,
+        'rgb',
+        siteCalibration,
+        images
+      );
+      triggerFileDownload(jpgBlob, 'terramesh_orthomosaic.jpg');
+      window.setTimeout(() => {
+        triggerFileDownload(new Blob([jgwText], { type: 'text/plain' }), 'terramesh_orthomosaic.jgw');
+      }, 280);
+      announce(
+        `Exported high-resolution orthomosaic JPG and matching JGW world file in ${activeCRS.epsg}.`
+      );
+    } finally {
+      setBusyExport(null);
+    }
+  };
+
+  const handleExportQualityReport = () => {
+    const report = {
+      project: terrain.name,
+      processedAt: terrain.processedAt,
+      completedSteps,
+      gpuBackend: gpuInfo,
+      coordinateSystem: activeCRS,
+      localSiteCalibration: siteCalibration,
+      cameraIntrinsics: camera,
+      rollingShutterCompensation: rollingShutter,
+      imagery: {
+        totalImages: images.length,
+        calibratedImages: images.filter((i) => i.calibrated).length,
+        gsdCmPerPx: terrain.gsdCmPx,
+      },
+      groundControlPoints: gcps.map((g) => ({
+        label: g.label,
+        type: g.type,
+        marks: g.marks.length,
+        errorXm: g.errorXm,
+        errorYm: g.errorYm,
+        errorZm: g.errorZm,
+      })),
+    };
+    triggerFileDownload(
+      new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }),
+      'terramesh_quality_report.json'
+    );
+    announce('Exported photogrammetry quality & bundle adjustment report (JSON).');
+  };
+
+  const isFeet = unitSystem === 'us_ft';
+  const intervalDisplay = isFeet
+    ? `${(contourSettings.intervalM * METERS_TO_US_FT).toFixed(2)} ft`
+    : `${contourSettings.intervalM.toFixed(2)} m`;
+  const resDisplay = isFeet
+    ? `${(contourSettings.resolutionM * METERS_TO_US_FT).toFixed(2)} ft`
+    : `${contourSettings.resolutionM.toFixed(2)} m`;
+
+  return (
+    <div className="w-full h-full overflow-y-auto bg-[#0d1117] p-6">
+      <div className="max-w-6xl mx-auto space-y-6">
+        {lastExportMsg && (
+          <div className="flex items-center gap-2.5 px-4 py-3 rounded-lg bg-teal-500/10 border border-teal-500/30 text-xs text-teal-200">
+            <CheckCircle2 className="w-4 h-4 text-teal-400 shrink-0" />
+            <span>{lastExportMsg}</span>
+          </div>
+        )}
+
+        {/* Section 1: Orthomosaic Raster Exports (Transparent GeoTIFF + JPG/JGW) */}
+        <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <FileCode2 className="w-4 h-4 text-teal-400" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Step 3 — Orthomosaic &amp; Elevation Exports (GeoTIFF Alpha &amp; JPG + JGW)
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Export a georeferenced RGBA GeoTIFF that preserves full alpha transparency outside flight coverage, or JPEG with a matching JGW world file in {activeCRS.epsg}.
+                </p>
+              </div>
+            </div>
+            <span className="text-xs font-mono text-slate-400">
+              {completedSteps.step3 ? 'Step 3 Ready' : 'Requires Step 3'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <button
+              onClick={handleExportGeoTIFF}
+              disabled={!completedSteps.step3 || busyExport !== null}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-teal-600 hover:bg-teal-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyExport === 'geotiff'
+                ? 'Writing GeoTIFF...'
+                : 'Export Transparent GeoTIFF (.tif)'}
+            </button>
+
+            <button
+              onClick={handleExportJpgJgw}
+              disabled={!completedSteps.step3 || busyExport !== null}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-40 disabled:cursor-not-allowed text-slate-950 text-xs font-semibold transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyExport === 'jpg'
+                ? 'Writing JPG + JGW...'
+                : 'Export JPG + Matching JGW'}
+            </button>
+
+            <button
+              onClick={handleExportQualityReport}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-[#1f2937] hover:bg-[#2a384c] text-slate-100 text-xs font-medium transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Quality Report (.json)
+            </button>
+          </div>
+        </div>
+
+        {/* Section 2: Contour Generator & AutoCAD DXF Export */}
+        <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5">
+              <Mountain className="w-4 h-4 text-amber-400" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Step 3 — Contour Lines &amp; AutoCAD DXF Export
+                </h2>
+                <p className="text-xs text-slate-400">
+                  User-specified contour interval and grid resolution — updates live in rayCloud &amp; Orthomosaic
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={handleExportDXF}
+              disabled={!completedSteps.step3 || busyExport !== null}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a384c] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold whitespace-nowrap transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyExport === 'dxf' ? 'Generating DXF...' : `Export Contours (.dxf) — ${contours.length} lines`}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+            <div>
+              <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                Interval (m) · {intervalDisplay}
+              </label>
+              <input
+                type="number"
+                step="0.25"
+                min="0.25"
+                max="20"
+                value={contourSettings.intervalM}
+                onChange={(e) =>
+                  onChangeContourSettings({
+                    ...contourSettings,
+                    intervalM: Math.max(0.25, parseFloat(e.target.value) || 1),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                Resolution (m) · {resDisplay}
+              </label>
+              <input
+                type="number"
+                step="0.5"
+                min="0.5"
+                max="15"
+                value={contourSettings.resolutionM}
+                onChange={(e) =>
+                  onChangeContourSettings({
+                    ...contourSettings,
+                    resolutionM: Math.max(0.5, parseFloat(e.target.value) || 2),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                Major Index Every N
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="10"
+                value={contourSettings.majorIndexEvery}
+                onChange={(e) =>
+                  onChangeContourSettings({
+                    ...contourSettings,
+                    majorIndexEvery: Math.max(1, parseInt(e.target.value, 10) || 5),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                Smoothing Passes
+              </label>
+              <input
+                type="number"
+                min="0"
+                max="3"
+                value={contourSettings.smoothingPasses}
+                onChange={(e) =>
+                  onChangeContourSettings({
+                    ...contourSettings,
+                    smoothingPasses: Math.max(0, Math.min(3, parseInt(e.target.value, 10) || 0)),
+                  })
+                }
+                className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+              />
+            </div>
+
+            <div className="flex items-end pb-1.5">
+              <label className="inline-flex items-center gap-2 font-sans text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={contourSettings.includeLabels}
+                  onChange={(e) =>
+                    onChangeContourSettings({
+                      ...contourSettings,
+                      includeLabels: e.target.checked,
+                    })
+                  }
+                  className="accent-amber-500"
+                />
+                DXF Text Labels
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Section 3: Step 2 Deliverables — SLPK 3D Mesh & LAS Point Cloud */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span className="inline-flex items-center gap-1.5 text-teal-400">
+                  <Box className="w-4 h-4" />
+                  ESRI I3S 1.7 (.slpk)
+                </span>
+                <span className="text-slate-400">
+                  {completedSteps.step2 ? 'Step 2 Ready' : 'Requires Step 2'}
+                </span>
+              </div>
+              <h3 className="text-sm font-semibold text-slate-100">3D Textured Mesh Package</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Uncompressed STORE-mode Scene Layer Package containing binary triangle geometry, surface normals, UV0 coordinates, and embedded aerial orthotexture for ArcGIS Pro.
+              </p>
+            </div>
+            <button
+              onClick={handleExportSLPK}
+              disabled={!completedSteps.step2 || busyExport !== null}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a374a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyExport === 'slpk' ? 'Packaging SLPK...' : 'Export 3D Mesh (.slpk)'}
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs font-mono">
+                <span className="inline-flex items-center gap-1.5 text-amber-400">
+                  <Layers className="w-4 h-4" />
+                  ASPRS LAS 1.2 (.las)
+                </span>
+                <span className="text-slate-400">
+                  {completedSteps.step2 ? 'Step 2 Ready' : 'Requires Step 2'}
+                </span>
+              </div>
+              <h3 className="text-sm font-semibold text-slate-100">Dense Classified Point Cloud</h3>
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Binary Point Data Record Format 2 with {terrain.pointCloudCount.toLocaleString()} georeferenced points in {activeCRS.epsg}, 16-bit RGB channels, intensity, ASPRS ground/stockpile classes, and CRS VLR.
+              </p>
+            </div>
+            <button
+              onClick={handleExportLAS}
+              disabled={!completedSteps.step2 || busyExport !== null}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a374a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {busyExport === 'las' ? 'Writing LAS...' : 'Export Point Cloud (.las)'}
+            </button>
+          </div>
+        </div>
+
+        {/* Section 4: Add Additional Imagery & Windows EXE Build Info */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ImagePlus className="w-4 h-4 text-amber-400" />
+                <h3 className="text-sm font-semibold text-slate-100">Project Drone Imagery</h3>
+              </div>
+              <span className="text-xs font-mono text-slate-400 tabular-nums">
+                {images.length} images
+              </span>
+            </div>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png"
+              multiple
+              onChange={(e) => {
+                if (e.target.files && e.target.files.length > 0) {
+                  onUploadDroneFiles(e.target.files);
+                  announce(`Added ${e.target.files.length} drone images with EXIF GPS metadata.`);
+                  e.target.value = '';
+                }
+              }}
+              className="hidden"
+            />
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="w-full py-4 border border-dashed border-white/20 hover:border-amber-500/60 rounded-lg bg-[#0d1117] text-xs text-slate-300 hover:text-white transition-colors"
+            >
+              Add More Drone JPEGs / PNGs to Project
+            </button>
+            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+              <Cpu className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+              <span className="truncate">
+                GPU Compute: {gpuInfo.backend} · {gpuInfo.rendererName}
+              </span>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <GitBranch className="w-4 h-4 text-teal-400" />
+              <h3 className="text-sm font-semibold text-slate-100">
+                Windows Desktop EXE &amp; GitHub Actions
+              </h3>
+            </div>
+            <div className="p-3 rounded bg-[#0d1117] border border-white/8 font-mono text-[11px] text-slate-300 space-y-1">
+              <div className="flex items-center gap-1.5 text-teal-400">
+                <Terminal className="w-3.5 h-3.5" />
+                <span>.github/workflows/build-windows.yml</span>
+              </div>
+              <div>Sync to GitHub to automatically compile TerraMesh Windows x64 NSIS &amp; Portable .exe.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

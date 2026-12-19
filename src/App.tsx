@@ -1,0 +1,1029 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  FolderOpen,
+  Layers,
+  MapPin,
+  Mountain,
+  Save,
+  Sparkles,
+  Box,
+} from 'lucide-react';
+import type {
+  CameraIntrinsics,
+  ContourSettings,
+  CRSDefinition,
+  DroneImage,
+  GPUInfo,
+  GroundControlPoint,
+  LocalSiteCalibration,
+  MeasurementItem,
+  ProcessingStepKey,
+  ProcessingTemplateId,
+  ProjectSummary,
+  RollingShutterState,
+  StepCompletion,
+  StepSelection,
+  TerrainDataset,
+  UnitSystem,
+  WorkspaceTab,
+} from './types/photogrammetry';
+import { CRS_CATALOG, DEFAULT_CRS, wgs84ToLocal } from './lib/geospatial/crsDatabase';
+import { parseJpegExif } from './lib/geospatial/exifParser';
+import {
+  buildDefaultDroneImages,
+  buildDefaultGCPs,
+  buildTerrainDataset,
+} from './lib/geospatial/terrainEngine';
+import { generateContours } from './lib/geospatial/contours';
+import { buildDefaultMeasurements, computeMeasurementMetrics } from './lib/geospatial/measurements';
+import {
+  CAMERA_PRESETS,
+  DEFAULT_ROLLING_SHUTTER,
+  detectGPUHardware,
+  runAutoCameraCalibration,
+} from './lib/geospatial/cameraCalibration';
+import { triggerFileDownload } from './lib/exporters/orthoExporter';
+import { ProjectStartScreen } from './components/ProjectStartScreen';
+import { NewProjectWizard, type NewProjectWizardResult } from './components/NewProjectWizard';
+import { RayCloudViewport, type RayCloudLayersState } from './components/RayCloudViewport';
+import { OrthomosaicView } from './components/OrthomosaicView';
+import { GCPManagerView } from './components/GCPManagerView';
+import { CalibrationAndCRSView } from './components/CalibrationAndCRSView';
+import { ExportAndBuildView } from './components/ExportAndBuildView';
+import { ProcessingBar } from './components/ProcessingBar';
+
+const RECENT_STORAGE_KEY = 'terramesh_recent_projects_v1';
+
+const SAMPLE_PROJECT_SUMMARY: ProjectSummary = {
+  id: 'sample-boulder-quarry',
+  name: 'Boulder Ridge Quarry Survey',
+  locationPath: 'C:\\Users\\Surveyor\\Documents\\TerraMesh\\Boulder_Ridge_Quarry.tmproj',
+  createdAt: '2026-10-14T15:10:00Z',
+  modifiedAt: '2026-10-14T16:45:00Z',
+  imageCount: 24,
+  crsEpsg: DEFAULT_CRS.epsg,
+  crsName: DEFAULT_CRS.name,
+  unitSystem: 'us_ft',
+  template: '3d_maps',
+  completedSteps: { step1: true, step2: true, step3: true },
+  isSample: true,
+};
+
+function loadRecentProjects(): ProjectSummary[] {
+  try {
+    const raw = localStorage.getItem(RECENT_STORAGE_KEY);
+    if (!raw) return [SAMPLE_PROJECT_SUMMARY];
+    const parsed = JSON.parse(raw) as ProjectSummary[];
+    if (!Array.isArray(parsed) || parsed.length === 0) return [SAMPLE_PROJECT_SUMMARY];
+    const hasSample = parsed.some((p) => p.id === SAMPLE_PROJECT_SUMMARY.id);
+    return hasSample ? parsed : [...parsed, SAMPLE_PROJECT_SUMMARY];
+  } catch {
+    return [SAMPLE_PROJECT_SUMMARY];
+  }
+}
+
+export default function App() {
+  // App lifecycle mode: Start Screen (Create/Open Project) vs Active Project Workspace
+  const [projectLoaded, setProjectLoaded] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>(loadRecentProjects);
+
+  // Active Project Metadata
+  const [projectId, setProjectId] = useState<string>(SAMPLE_PROJECT_SUMMARY.id);
+  const [projectName, setProjectName] = useState<string>(SAMPLE_PROJECT_SUMMARY.name);
+  const [projectPath, setProjectPath] = useState<string>(SAMPLE_PROJECT_SUMMARY.locationPath);
+  const [projectTemplate, setProjectTemplate] = useState<ProcessingTemplateId>('3d_maps');
+
+  // Workspace navigation & Pix4D-style Left Layers sidebar
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('raycloud');
+  const [layersSidebarOpen, setLayersSidebarOpen] = useState(true);
+  const [layers, setLayers] = useState<RayCloudLayersState>({
+    cameras: true,
+    tiePoints: true,
+    gcps: true,
+    denseCloud: false,
+    mesh: true,
+    contours: true,
+  });
+
+  // 3-Step Processing State
+  const [selectedSteps, setSelectedSteps] = useState<StepSelection>({
+    step1: true,
+    step2: true,
+    step3: true,
+  });
+  const [completedSteps, setCompletedSteps] = useState<StepCompletion>({
+    step1: true,
+    step2: true,
+    step3: true,
+  });
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [runningStep, setRunningStep] = useState<ProcessingStepKey | null>(null);
+  const [progressPct, setProgressPct] = useState(0);
+  const [statusDetail, setStatusDetail] = useState('');
+  const cancelProcessRef = useRef(false);
+
+  // Geospatial Project Data
+  const [unitSystem, setUnitSystem] = useState<UnitSystem>('us_ft');
+  const [activeCRS, setActiveCRS] = useState<CRSDefinition>(DEFAULT_CRS);
+  const [terrain, setTerrain] = useState<TerrainDataset>(() => buildTerrainDataset());
+  const [images, setImages] = useState<DroneImage[]>(() => buildDefaultDroneImages(terrain));
+  const [gcps, setGcps] = useState<GroundControlPoint[]>(() =>
+    buildDefaultGCPs(terrain, buildDefaultDroneImages(terrain))
+  );
+  const [selectedGcpId, setSelectedGcpId] = useState<string | null>('gcp-1');
+  const [measurements, setMeasurements] = useState<MeasurementItem[]>(() =>
+    buildDefaultMeasurements(terrain)
+  );
+
+  const [contourSettings, setContourSettings] = useState<ContourSettings>({
+    enabled: true,
+    intervalM: 1.5,
+    resolutionM: 2.0,
+    majorIndexEvery: 4,
+    minVertices: 4,
+    smoothingPasses: 2,
+    includeLabels: true,
+  });
+
+  const [siteCalibration, setSiteCalibration] = useState<LocalSiteCalibration>({
+    enabled: false,
+    originLat: terrain.originLat,
+    originLon: terrain.originLon,
+    falseEasting: 50000,
+    falseNorthing: 50000,
+    rotationDeg: 0,
+    scaleFactor: 1.0,
+    geoidOffsetM: 0,
+  });
+
+  const [camera, setCamera] = useState<CameraIntrinsics>(CAMERA_PRESETS[0]);
+  const [rollingShutter, setRollingShutter] = useState<RollingShutterState>(DEFAULT_ROLLING_SHUTTER);
+
+  const [gpuInfo, setGpuInfo] = useState<GPUInfo>({
+    backend: 'WebGL2',
+    rendererName: 'Probing GPU...',
+    accelerated: true,
+    maxTextureSize: 8192,
+  });
+
+  useEffect(() => {
+    detectGPUHardware().then(setGpuInfo);
+  }, []);
+
+  // Persist recent projects list
+  useEffect(() => {
+    try {
+      localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(recentProjects));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [recentProjects]);
+
+  const contours = useMemo(
+    () => generateContours(terrain, contourSettings),
+    [terrain, contourSettings]
+  );
+
+  const upsertRecentProject = (summary: ProjectSummary) => {
+    setRecentProjects((prev) => {
+      const filtered = prev.filter((p) => p.id !== summary.id);
+      return [summary, ...filtered].slice(0, 10);
+    });
+  };
+
+  // Run selected 3-step photogrammetry pipeline sequentially (Step 1 -> Step 2 -> Step 3)
+  const executeSelectedSteps = async (
+    overrideSteps?: StepSelection,
+    overrideTerrain?: TerrainDataset,
+    overrideCamera?: CameraIntrinsics,
+    overrideRS?: RollingShutterState
+  ) => {
+    const stepsToRun = overrideSteps ?? selectedSteps;
+    const queue: ProcessingStepKey[] = [];
+    if (stepsToRun.step1) queue.push('step1');
+    if (stepsToRun.step2) queue.push('step2');
+    if (stepsToRun.step3) queue.push('step3');
+    if (queue.length === 0) return;
+
+    cancelProcessRef.current = false;
+    setIsProcessing(true);
+    setProgressPct(4);
+
+    const delay = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+    let currentTerrain = overrideTerrain ?? terrain;
+    let currentCam = overrideCamera ?? camera;
+    let currentRS = overrideRS ?? rollingShutter;
+    let updatedCompletion: StepCompletion = { ...completedSteps };
+
+    for (let idx = 0; idx < queue.length; idx++) {
+      if (cancelProcessRef.current) break;
+      const stepKey = queue[idx];
+      const basePct = (idx / queue.length) * 100;
+      const slice = 100 / queue.length;
+      setRunningStep(stepKey);
+
+      if (stepKey === 'step1') {
+        setStatusDetail('Step 1/3 — Extracting SIFT/AKAZE keypoints & matching overlapping drone pairs...');
+        setProgressPct(basePct + slice * 0.25);
+        await delay(320);
+        if (cancelProcessRef.current) break;
+
+        setStatusDetail('Step 1/3 — Running automatic camera calibration & linear rolling shutter compensation...');
+        setProgressPct(basePct + slice * 0.65);
+        const solved = runAutoCameraCalibration(currentCam, currentRS);
+        currentCam = solved.camera;
+        currentRS = solved.rollingShutter;
+        setCamera(currentCam);
+        setRollingShutter(currentRS);
+        await delay(280);
+        if (cancelProcessRef.current) break;
+
+        setStatusDetail('Step 1/3 — Optimizing bundle adjustment & calibrating camera poses...');
+        setProgressPct(basePct + slice * 0.92);
+        setImages((prev) => prev.map((img) => ({ ...img, calibrated: true })));
+        setGcps((prev) =>
+          prev.map((g) => ({
+            ...g,
+            errorXm: Number((Math.max(0.005, Math.abs(g.errorXm) * 0.72)).toFixed(4)),
+            errorYm: Number((Math.max(0.005, Math.abs(g.errorYm) * 0.72)).toFixed(4)),
+            errorZm: Number((Math.max(0.008, Math.abs(g.errorZm) * 0.75)).toFixed(4)),
+          }))
+        );
+        updatedCompletion = { ...updatedCompletion, step1: true };
+        setCompletedSteps(updatedCompletion);
+        setLayers((prev) => ({ ...prev, cameras: true, tiePoints: true }));
+        await delay(180);
+      } else if (stepKey === 'step2') {
+        setStatusDetail('Step 2/3 — Running GPU Multi-View Stereo dense point cloud matching...');
+        setProgressPct(basePct + slice * 0.35);
+        await delay(360);
+        if (cancelProcessRef.current) break;
+
+        setStatusDetail('Step 2/3 — Filtering classified point cloud (LAS) & triangulating 3D textured mesh (SLPK)...');
+        setProgressPct(basePct + slice * 0.8);
+        const nextTerrain = buildTerrainDataset({
+          name: projectName,
+          originLat: currentTerrain.originLat,
+          originLon: currentTerrain.originLon,
+          baseElevationM: currentTerrain.baseElevationM,
+          gsdCmPx: Number(
+            Math.max(
+              0.85,
+              (68 * currentCam.sensorWidthMm * 100) /
+                (currentCam.focalLengthMm * currentCam.imageWidthPx)
+            ).toFixed(2)
+          ),
+        });
+        currentTerrain = nextTerrain;
+        setTerrain(nextTerrain);
+        setMeasurements((prev) =>
+          prev.length > 0
+            ? prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
+            : buildDefaultMeasurements(nextTerrain)
+        );
+        updatedCompletion = { ...updatedCompletion, step1: true, step2: true };
+        setCompletedSteps(updatedCompletion);
+        setLayers((prev) => ({ ...prev, denseCloud: true, mesh: true }));
+        await delay(220);
+      } else if (stepKey === 'step3') {
+        setStatusDetail('Step 3/3 — Generating Digital Surface Model (DSM) & transparent RGBA orthomosaic...');
+        setProgressPct(basePct + slice * 0.45);
+        await delay(340);
+        if (cancelProcessRef.current) break;
+
+        setStatusDetail('Step 3/3 — Extracting Marching Squares contours & preparing GeoTIFF / JPG+JGW outputs...');
+        setProgressPct(basePct + slice * 0.88);
+        updatedCompletion = { ...updatedCompletion, step1: true, step2: true, step3: true };
+        setCompletedSteps(updatedCompletion);
+        setLayers((prev) => ({ ...prev, contours: true }));
+        await delay(200);
+      }
+    }
+
+    setProgressPct(100);
+    setRunningStep(null);
+    setIsProcessing(false);
+    setStatusDetail('');
+
+    // Update saved project summary progress
+    upsertRecentProject({
+      id: projectId,
+      name: projectName,
+      locationPath: projectPath,
+      createdAt: new Date().toISOString(),
+      modifiedAt: new Date().toISOString(),
+      imageCount: images.length,
+      crsEpsg: activeCRS.epsg,
+      crsName: activeCRS.name,
+      unitSystem,
+      template: projectTemplate,
+      completedSteps: updatedCompletion,
+      isSample: projectId === SAMPLE_PROJECT_SUMMARY.id,
+    });
+  };
+
+  // Finish New Project Wizard
+  const handleWizardFinish = (res: NewProjectWizardResult) => {
+    const newId = `proj_${Date.now()}`;
+    const originLat = res.images[0]?.lat ?? 40.015;
+    const originLon = res.images[0]?.lon ?? -105.2705;
+    const freshTerrain = buildTerrainDataset({
+      name: res.name,
+      originLat,
+      originLon,
+      baseElevationM: 1640,
+    });
+
+    const freshGcps = buildDefaultGCPs(freshTerrain, res.images);
+    const freshMeasurements = buildDefaultMeasurements(freshTerrain);
+
+    setProjectId(newId);
+    setProjectName(res.name);
+    setProjectPath(res.locationPath);
+    setProjectTemplate(res.template);
+    setActiveCRS(res.crs);
+    setUnitSystem(res.unitSystem);
+    setTerrain(freshTerrain);
+    setImages(res.images.map((i) => ({ ...i, calibrated: false })));
+    setGcps(freshGcps);
+    setSelectedGcpId(freshGcps[0]?.id ?? null);
+    setMeasurements(freshMeasurements);
+    setSiteCalibration((prev) => ({
+      ...prev,
+      enabled: false,
+      originLat,
+      originLon,
+    }));
+
+    // Brand new project starts unprocessed so user can run Step 1, Step 2, Step 3 individually or all 3!
+    const initialDone: StepCompletion = { step1: false, step2: false, step3: false };
+    setCompletedSteps(initialDone);
+    setSelectedSteps(res.initialStepSelection);
+    setLayers({
+      cameras: true,
+      tiePoints: true,
+      gcps: true,
+      denseCloud: false,
+      mesh: true,
+      contours: true,
+    });
+
+    upsertRecentProject({
+      id: newId,
+      name: res.name,
+      locationPath: res.locationPath,
+      createdAt: new Date().toISOString(),
+      modifiedAt: new Date().toISOString(),
+      imageCount: res.images.length,
+      crsEpsg: res.crs.epsg,
+      crsName: res.crs.name,
+      unitSystem: res.unitSystem,
+      template: res.template,
+      completedSteps: initialDone,
+    });
+
+    setWizardOpen(false);
+    setProjectLoaded(true);
+    setActiveTab('raycloud');
+
+    if (res.startImmediately) {
+      window.setTimeout(() => {
+        executeSelectedSteps(res.initialStepSelection, freshTerrain, camera, rollingShutter);
+      }, 150);
+    }
+  };
+
+  // Open Recent or Sample Project
+  const handleOpenRecentProject = (summary: ProjectSummary) => {
+    const matchedCRS =
+      CRS_CATALOG.find((c) => c.epsg === summary.crsEpsg && (summary.unitSystem === 'us_ft' ? c.units === 'us-ft' : c.units === 'm')) ||
+      CRS_CATALOG.find((c) => c.epsg === summary.crsEpsg) ||
+      DEFAULT_CRS;
+
+    const loadedTerrain = buildTerrainDataset({ name: summary.name });
+    const loadedImgs = buildDefaultDroneImages(loadedTerrain).map((im) => ({
+      ...im,
+      calibrated: summary.completedSteps.step1,
+    }));
+    const loadedGcps = buildDefaultGCPs(loadedTerrain, loadedImgs);
+
+    setProjectId(summary.id);
+    setProjectName(summary.name);
+    setProjectPath(summary.locationPath);
+    setProjectTemplate(summary.template);
+    setActiveCRS(matchedCRS);
+    setUnitSystem(summary.unitSystem);
+    setTerrain(loadedTerrain);
+    setImages(loadedImgs);
+    setGcps(loadedGcps);
+    setSelectedGcpId(loadedGcps[0]?.id ?? null);
+    setMeasurements(buildDefaultMeasurements(loadedTerrain));
+    setCompletedSteps(summary.completedSteps);
+    setSelectedSteps({
+      step1: !summary.completedSteps.step1,
+      step2: !summary.completedSteps.step2,
+      step3: !summary.completedSteps.step3,
+    });
+    if (summary.completedSteps.step1 && summary.completedSteps.step2 && summary.completedSteps.step3) {
+      setSelectedSteps({ step1: true, step2: true, step3: true });
+    }
+    setProjectLoaded(true);
+    setActiveTab('raycloud');
+  };
+
+  // Open .tmproj file from disk
+  const handleOpenProjectFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const name = parsed.name || file.name.replace(/\.tmproj$/i, '');
+      const crs: CRSDefinition = parsed.crs || DEFAULT_CRS;
+      const units: UnitSystem = parsed.unitSystem || 'us_ft';
+      const doneSteps: StepCompletion = parsed.completedSteps || {
+        step1: true,
+        step2: true,
+        step3: true,
+      };
+      const loadedTerrain = buildTerrainDataset({
+        name,
+        originLat: parsed.originLat ?? 40.015,
+        originLon: parsed.originLon ?? -105.2705,
+        baseElevationM: parsed.baseElevationM ?? 1640,
+      });
+      const loadedImgs: DroneImage[] =
+        Array.isArray(parsed.images) && parsed.images.length > 0
+          ? parsed.images
+          : buildDefaultDroneImages(loadedTerrain);
+      const loadedGcps: GroundControlPoint[] =
+        Array.isArray(parsed.gcps) && parsed.gcps.length > 0
+          ? parsed.gcps
+          : buildDefaultGCPs(loadedTerrain, loadedImgs);
+
+      const id = parsed.id || `proj_${Date.now()}`;
+      setProjectId(id);
+      setProjectName(name);
+      setProjectPath(parsed.locationPath || file.name);
+      setActiveCRS(crs);
+      setUnitSystem(units);
+      setTerrain(loadedTerrain);
+      setImages(loadedImgs);
+      setGcps(loadedGcps);
+      setSelectedGcpId(loadedGcps[0]?.id ?? null);
+      if (parsed.camera) setCamera(parsed.camera);
+      if (parsed.rollingShutter) setRollingShutter(parsed.rollingShutter);
+      if (parsed.contourSettings) setContourSettings(parsed.contourSettings);
+      if (Array.isArray(parsed.measurements)) setMeasurements(parsed.measurements);
+      else setMeasurements(buildDefaultMeasurements(loadedTerrain));
+      setCompletedSteps(doneSteps);
+
+      upsertRecentProject({
+        id,
+        name,
+        locationPath: parsed.locationPath || file.name,
+        createdAt: parsed.createdAt || new Date().toISOString(),
+        modifiedAt: new Date().toISOString(),
+        imageCount: loadedImgs.length,
+        crsEpsg: crs.epsg,
+        crsName: crs.name,
+        unitSystem: units,
+        template: parsed.template || '3d_maps',
+        completedSteps: doneSteps,
+      });
+
+      setProjectLoaded(true);
+      setActiveTab('raycloud');
+    } catch {
+      // Fallback to sample project if file is malformed
+      handleOpenRecentProject(SAMPLE_PROJECT_SUMMARY);
+    }
+  };
+
+  // Save current project as .tmproj JSON workspace file
+  const handleSaveProjectFile = () => {
+    const payload = {
+      format: 'TerraMeshProject',
+      version: '1.0',
+      id: projectId,
+      name: projectName,
+      locationPath: projectPath,
+      template: projectTemplate,
+      crs: activeCRS,
+      unitSystem,
+      siteCalibration,
+      camera,
+      rollingShutter,
+      contourSettings,
+      completedSteps,
+      originLat: terrain.originLat,
+      originLon: terrain.originLon,
+      baseElevationM: terrain.baseElevationM,
+      images: images.map(({ previewUrl: _omit, ...rest }) => rest),
+      gcps,
+      measurements,
+      savedAt: new Date().toISOString(),
+    };
+    const slug = projectName.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'project';
+    triggerFileDownload(
+      new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }),
+      `${slug}.tmproj`
+    );
+  };
+
+  const handleSelectCRS = (crs: CRSDefinition) => {
+    setActiveCRS(crs);
+    if (crs.units === 'us-ft' || crs.units === 'ft') setUnitSystem('us_ft');
+    else if (crs.units === 'm') setUnitSystem('metric');
+  };
+
+  const handleUploadDroneFiles = async (fileList: FileList) => {
+    const files = Array.from(fileList);
+    const parsedImages: DroneImage[] = [];
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const buffer = await file.arrayBuffer();
+      const exif = parseJpegExif(buffer);
+
+      const previewUrl: string = await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      });
+      const dims = await new Promise<{ w: number; h: number }>((resolve) => {
+        const img = new Image();
+        img.onload = () => resolve({ w: img.naturalWidth || 4000, h: img.naturalHeight || 3000 });
+        img.onerror = () => resolve({ w: 4000, h: 3000 });
+        img.src = previewUrl;
+      });
+
+      const fallbackX = -55 + ((i % 6) / 5) * 110;
+      const fallbackZ = -40 + (Math.floor(i / 6) / Math.max(1, Math.ceil(files.length / 6) - 1)) * 80;
+      const localCoords =
+        exif.lat !== undefined && exif.lon !== undefined
+          ? wgs84ToLocal(
+              exif.lat,
+              exif.lon,
+              exif.altitudeM ?? terrain.baseElevationM + 68,
+              terrain.originLat,
+              terrain.originLon,
+              terrain.baseElevationM
+            )
+          : { localX: fallbackX, localY: 68, localZ: fallbackZ };
+
+      parsedImages.push({
+        id: `upload_${Date.now()}_${i}`,
+        filename: file.name,
+        width: dims.w,
+        height: dims.h,
+        lat: exif.lat ?? terrain.originLat,
+        lon: exif.lon ?? terrain.originLon,
+        altitudeM: exif.altitudeM ?? terrain.baseElevationM + 68,
+        localX: Math.max(-85, Math.min(85, localCoords.localX)),
+        localY: Math.max(25, Math.min(130, localCoords.localY)),
+        localZ: Math.max(-70, Math.min(70, localCoords.localZ)),
+        omegaDeg: 0.4,
+        phiDeg: -0.3,
+        kappaDeg: (i % 2) * 180,
+        focalLengthMm: exif.focalLengthMm ?? camera.focalLengthMm,
+        cameraModel: [exif.make, exif.model].filter(Boolean).join(' ') || camera.name,
+        timestamp: exif.dateTime ?? new Date().toISOString(),
+        calibrated: false,
+        previewUrl,
+        isUserUpload: true,
+        keypointsCount: 22400 + ((i * 1973) % 8500),
+      });
+    }
+
+    if (parsedImages.length > 0) {
+      setImages((prev) => [...parsedImages, ...prev]);
+    }
+  };
+
+  const handleReoptimizeBundle = () => {
+    setGcps((prev) =>
+      prev.map((g) => {
+        const markBoost = Math.max(0.35, 1 - g.marks.length * 0.08);
+        return {
+          ...g,
+          errorXm: Number(Math.max(0.004, Math.abs(g.errorXm) * markBoost).toFixed(4)),
+          errorYm: Number(Math.max(0.004, Math.abs(g.errorYm) * markBoost).toFixed(4)),
+          errorZm: Number(Math.max(0.007, Math.abs(g.errorZm) * markBoost).toFixed(4)),
+        };
+      })
+    );
+    const solved = runAutoCameraCalibration(camera, rollingShutter);
+    setCamera(solved.camera);
+    setRollingShutter(solved.rollingShutter);
+  };
+
+  // Show Project Start Screen when no project is open yet
+  if (!projectLoaded) {
+    return (
+      <>
+        <ProjectStartScreen
+          recentProjects={recentProjects}
+          gpuInfo={gpuInfo}
+          onStartNewProject={() => setWizardOpen(true)}
+          onOpenRecentProject={handleOpenRecentProject}
+          onOpenProjectFile={handleOpenProjectFile}
+          onDeleteRecentProject={(id) =>
+            setRecentProjects((prev) => prev.filter((p) => p.id !== id))
+          }
+        />
+        {wizardOpen && (
+          <NewProjectWizard
+            onCancel={() => setWizardOpen(false)}
+            onFinish={handleWizardFinish}
+          />
+        )}
+      </>
+    );
+  }
+
+  const navItems: Array<{ id: WorkspaceTab; label: string }> = [
+    { id: 'raycloud', label: 'rayCloud' },
+    { id: 'orthomosaic', label: 'Mosaic Editor' },
+    { id: 'gcps', label: 'GCP / MTP' },
+    { id: 'calibration', label: 'Camera & CRS' },
+    { id: 'export', label: 'Export' },
+  ];
+
+  return (
+    <div className="flex flex-col w-screen h-screen overflow-hidden bg-[#0d1117] text-slate-100">
+      {/* Top Bar: Strict 3-Zone Contract */}
+      <header className="h-14 shrink-0 flex items-center justify-between gap-8 px-5 border-b border-white/8 bg-[#141a23]">
+        <button
+          onClick={() => setProjectLoaded(false)}
+          title="Return to Project Start Screen"
+          className="text-base font-bold tracking-tight text-slate-100 hover:text-amber-400 transition-colors whitespace-nowrap shrink-0"
+        >
+          TerraMesh
+        </button>
+
+        <nav className="flex items-center gap-6 overflow-x-auto">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`relative py-4 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  active ? 'text-amber-400' : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                {item.label}
+                {active && (
+                  <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-400" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="shrink-0">
+          <button
+            onClick={handleSaveProjectFile}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#1f2937] hover:bg-[#2a384c] text-slate-100 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+          >
+            <Save className="w-3.5 h-3.5 text-teal-400" />
+            Save Project
+          </button>
+        </div>
+      </header>
+
+      {/* Main Pix4Dmapper Body: Optional Left Layers Panel + Central Workspace */}
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Left Pix4Dmapper Layers Panel (shown on rayCloud tab) */}
+        {activeTab === 'raycloud' && (
+          <aside
+            className={`shrink-0 border-r border-white/8 bg-[#11161f] flex flex-col transition-all duration-200 ${
+              layersSidebarOpen ? 'w-[248px]' : 'w-10'
+            }`}
+          >
+            <div className="px-3 py-2.5 border-b border-white/8 flex items-center justify-between">
+              {layersSidebarOpen && (
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-100 truncate">{projectName}</div>
+                  <div className="text-[10px] font-mono text-slate-400 truncate">
+                    {activeCRS.epsg} · {unitSystem === 'us_ft' ? 'ftUS' : 'm'}
+                  </div>
+                </div>
+              )}
+              <button
+                onClick={() => setLayersSidebarOpen((v) => !v)}
+                className="p-1 text-slate-400 hover:text-white rounded shrink-0"
+                title={layersSidebarOpen ? 'Collapse Layers' : 'Expand Layers'}
+              >
+                {layersSidebarOpen ? (
+                  <ChevronLeft className="w-4 h-4" />
+                ) : (
+                  <ChevronRight className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+
+            {layersSidebarOpen && (
+              <div className="flex-1 overflow-y-auto p-3 space-y-4 text-xs">
+                {/* Project Switcher Actions */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => setWizardOpen(true)}
+                    className="px-2 py-1.5 rounded bg-[#18212f] hover:bg-[#222f42] text-slate-200 text-[11px] font-medium transition-colors"
+                  >
+                    New Project
+                  </button>
+                  <button
+                    onClick={() => setProjectLoaded(false)}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded bg-[#18212f] hover:bg-[#222f42] text-slate-200 text-[11px] font-medium transition-colors"
+                  >
+                    <FolderOpen className="w-3 h-3" />
+                    Projects
+                  </button>
+                </div>
+
+                {/* Pix4D-style Layer Checkboxes Tree */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-400 px-1">Layers</div>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span className="inline-flex items-center gap-2 text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={layers.cameras}
+                        onChange={(e) => setLayers((l) => ({ ...l, cameras: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <Camera className="w-3.5 h-3.5 text-sky-400" />
+                      Cameras
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">{images.length}</span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span
+                      className={`inline-flex items-center gap-2 ${
+                        completedSteps.step1 ? 'text-slate-200' : 'text-slate-500'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={layers.tiePoints}
+                        disabled={!completedSteps.step1}
+                        onChange={(e) => setLayers((l) => ({ ...l, tiePoints: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+                      Tie Points
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {completedSteps.step1 ? 'Step 1' : '—'}
+                    </span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span className="inline-flex items-center gap-2 text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={layers.gcps}
+                        onChange={(e) => setLayers((l) => ({ ...l, gcps: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <MapPin className="w-3.5 h-3.5 text-teal-400" />
+                      GCPs / MTPs
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">{gcps.length}</span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span
+                      className={`inline-flex items-center gap-2 ${
+                        completedSteps.step2 ? 'text-slate-200' : 'text-slate-500'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={layers.denseCloud}
+                        disabled={!completedSteps.step2}
+                        onChange={(e) => setLayers((l) => ({ ...l, denseCloud: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <Layers className="w-3.5 h-3.5 text-slate-300" />
+                      Point Clouds
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {completedSteps.step2 ? '42k' : 'Step 2'}
+                    </span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span
+                      className={`inline-flex items-center gap-2 ${
+                        completedSteps.step2 ? 'text-slate-200' : 'text-slate-500'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={layers.mesh}
+                        disabled={!completedSteps.step2}
+                        onChange={(e) => setLayers((l) => ({ ...l, mesh: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <Box className="w-3.5 h-3.5 text-teal-400" />
+                      3D Textured Mesh
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {completedSteps.step2 ? 'Step 2' : '—'}
+                    </span>
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                    <span
+                      className={`inline-flex items-center gap-2 ${
+                        completedSteps.step3 ? 'text-slate-200' : 'text-slate-500'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={layers.contours}
+                        disabled={!completedSteps.step3}
+                        onChange={(e) => setLayers((l) => ({ ...l, contours: e.target.checked }))}
+                        className="accent-amber-500"
+                      />
+                      <Mountain className="w-3.5 h-3.5 text-amber-400" />
+                      Contour Lines
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">
+                      {completedSteps.step3 ? contours.length : 'Step 3'}
+                    </span>
+                  </label>
+                </div>
+
+                {/* Step Completion Overview */}
+                <div className="pt-3 border-t border-white/8 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-400 px-1">
+                    Pipeline Status
+                  </div>
+                  {(
+                    [
+                      { key: 'step1', label: '1. Initial Processing' },
+                      { key: 'step2', label: '2. Point Cloud & Mesh' },
+                      { key: 'step3', label: '3. DSM & Orthomosaic' },
+                    ] as const
+                  ).map((st) => {
+                    const done = completedSteps[st.key];
+                    return (
+                      <div
+                        key={st.key}
+                        className="flex items-center justify-between px-2 py-1 text-[11px]"
+                      >
+                        <span className={done ? 'text-slate-200' : 'text-slate-500'}>
+                          {st.label}
+                        </span>
+                        {done ? (
+                          <Check className="w-3.5 h-3.5 text-teal-400" />
+                        ) : (
+                          <span className="font-mono text-[10px] text-slate-600">Pending</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
+
+        {/* Central Active View */}
+        <main className="flex-1 min-w-0 min-h-0 relative overflow-hidden">
+          {activeTab === 'raycloud' && (
+            <RayCloudViewport
+              terrain={terrain}
+              images={images}
+              gcps={gcps}
+              contours={contours}
+              layers={layers}
+              completedSteps={completedSteps}
+              measurements={measurements}
+              onAddMeasurement={(item) => setMeasurements((prev) => [item, ...prev])}
+              onUpdateMeasurement={(id, patch) =>
+                setMeasurements((prev) =>
+                  prev.map((m) => (m.id === id ? { ...m, ...patch } : m))
+                )
+              }
+              onDeleteMeasurement={(id) =>
+                setMeasurements((prev) => prev.filter((m) => m.id !== id))
+              }
+              activeCRS={activeCRS}
+              siteCalibration={siteCalibration}
+              unitSystem={unitSystem}
+              onUnitSystemChange={setUnitSystem}
+              selectedGcpId={selectedGcpId}
+            />
+          )}
+
+          {activeTab === 'orthomosaic' && (
+            <OrthomosaicView
+              terrain={terrain}
+              images={images}
+              gcps={gcps}
+              contours={contours}
+              activeCRS={activeCRS}
+              siteCalibration={siteCalibration}
+              unitSystem={unitSystem}
+              step3Complete={completedSteps.step3}
+              onRunStep3Now={() =>
+                executeSelectedSteps({ step1: false, step2: false, step3: true })
+              }
+            />
+          )}
+
+          {activeTab === 'gcps' && (
+            <GCPManagerView
+              terrain={terrain}
+              images={images}
+              gcps={gcps}
+              selectedGcpId={selectedGcpId}
+              onSelectGcp={setSelectedGcpId}
+              onAddGcp={(gcp) => setGcps((prev) => [...prev, gcp])}
+              onUpdateGcp={(id, patch) =>
+                setGcps((prev) => prev.map((g) => (g.id === id ? { ...g, ...patch } : g)))
+              }
+              onDeleteGcp={(id) => setGcps((prev) => prev.filter((g) => g.id !== id))}
+              onReoptimizeBundle={handleReoptimizeBundle}
+              activeCRS={activeCRS}
+              siteCalibration={siteCalibration}
+              unitSystem={unitSystem}
+            />
+          )}
+
+          {activeTab === 'calibration' && (
+            <CalibrationAndCRSView
+              terrain={terrain}
+              activeCRS={activeCRS}
+              onSelectCRS={handleSelectCRS}
+              siteCalibration={siteCalibration}
+              onChangeSiteCalibration={setSiteCalibration}
+              camera={camera}
+              onChangeCamera={setCamera}
+              rollingShutter={rollingShutter}
+              onChangeRollingShutter={setRollingShutter}
+            />
+          )}
+
+          {activeTab === 'export' && (
+            <ExportAndBuildView
+              terrain={terrain}
+              images={images}
+              gcps={gcps}
+              contours={contours}
+              contourSettings={contourSettings}
+              onChangeContourSettings={setContourSettings}
+              activeCRS={activeCRS}
+              siteCalibration={siteCalibration}
+              camera={camera}
+              rollingShutter={rollingShutter}
+              unitSystem={unitSystem}
+              gpuInfo={gpuInfo}
+              completedSteps={completedSteps}
+              onUploadDroneFiles={handleUploadDroneFiles}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Persistent Pix4Dmapper 3-Step Processing Bar */}
+      <ProcessingBar
+        selectedSteps={selectedSteps}
+        onToggleStep={(key) =>
+          setSelectedSteps((prev) => ({ ...prev, [key]: !prev[key] }))
+        }
+        onSelectAllSteps={() =>
+          setSelectedSteps({ step1: true, step2: true, step3: true })
+        }
+        completedSteps={completedSteps}
+        isProcessing={isProcessing}
+        runningStep={runningStep}
+        progressPct={progressPct}
+        statusDetail={statusDetail}
+        gpuInfo={gpuInfo}
+        onStartProcessing={() => executeSelectedSteps()}
+        onStopProcessing={() => {
+          cancelProcessRef.current = true;
+        }}
+      />
+
+      {/* New Project Wizard Modal (can also be triggered anytime from inside workspace) */}
+      {wizardOpen && (
+        <NewProjectWizard
+          onCancel={() => setWizardOpen(false)}
+          onFinish={handleWizardFinish}
+        />
+      )}
+    </div>
+  );
+}

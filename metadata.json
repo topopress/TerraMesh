@@ -1,0 +1,6 @@
+{
+  "name": "TerraMesh",
+  "description": "Drone photogrammetry workstation for GPU-accelerated 3D meshes, orthomosaics, GCP image marking, volume measurements, State Plane CRS, camera calibration, and LAS/SLPK/DXF export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
