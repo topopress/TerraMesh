@@ -355,6 +355,126 @@ export function projectWorldToDroneImage(
 }
 
 /**
+ * Triangulates an updated approximate 3D world position (localX, localY, localZ) from 2 or more
+ * user-placed GCP marks using least-squares 3D camera ray intersection (inverse of projectWorldToDroneImage).
+ * Falls back to ray-plane intersection at fallbackY if camera rays are nearly parallel.
+ */
+export function triangulateGcpFromMarks(
+  marks: Array<{ imageId: string; u: number; v: number }>,
+  images: DroneImage[],
+  fallbackY: number
+): { localX: number; localY: number; localZ: number } | null {
+  const imageById = new Map<string, DroneImage>();
+  for (const img of images) {
+    imageById.set(img.id, img);
+  }
+
+  const rays: Array<{ cx: number; cy: number; cz: number; dx: number; dy: number; dz: number }> = [];
+  for (const mark of marks) {
+    const img = imageById.get(mark.imageId);
+    if (!img) continue;
+
+    // Exact inverse of projectWorldToDroneImage forward model
+    const rxPerDy = (mark.u - 0.5) * 1.42;
+    const rzPerDy = (mark.v - 0.5) * 1.06;
+    const rad = (img.kappaDeg * Math.PI) / 180;
+    const cosK = Math.cos(rad);
+    const sinK = Math.sin(rad);
+
+    const vx = rxPerDy * cosK - rzPerDy * sinK;
+    const vy = -1;
+    const vz = rxPerDy * sinK + rzPerDy * cosK;
+    const len = Math.hypot(vx, vy, vz);
+    if (len < 1e-9) continue;
+
+    rays.push({
+      cx: img.localX,
+      cy: img.localY,
+      cz: img.localZ,
+      dx: vx / len,
+      dy: vy / len,
+      dz: vz / len,
+    });
+  }
+
+  if (rays.length < 2) return null;
+
+  // Build normal equations: sum_i (I - d_i d_i^T) P = sum_i (I - d_i d_i^T) C_i
+  let a00 = 0, a01 = 0, a02 = 0;
+  let a11 = 0, a12 = 0, a22 = 0;
+  let b0 = 0, b1 = 0, b2 = 0;
+
+  for (const r of rays) {
+    const m00 = 1 - r.dx * r.dx;
+    const m01 = -r.dx * r.dy;
+    const m02 = -r.dx * r.dz;
+    const m11 = 1 - r.dy * r.dy;
+    const m12 = -r.dy * r.dz;
+    const m22 = 1 - r.dz * r.dz;
+
+    a00 += m00;
+    a01 += m01;
+    a02 += m02;
+    a11 += m11;
+    a12 += m12;
+    a22 += m22;
+
+    b0 += m00 * r.cx + m01 * r.cy + m02 * r.cz;
+    b1 += m01 * r.cx + m11 * r.cy + m12 * r.cz;
+    b2 += m02 * r.cx + m12 * r.cy + m22 * r.cz;
+  }
+
+  // Solve symmetric 3x3 system via cofactors (Cramer's rule)
+  const c00 = a11 * a22 - a12 * a12;
+  const c01 = -(a01 * a22 - a12 * a02);
+  const c02 = a01 * a12 - a11 * a02;
+  const c11 = a00 * a22 - a02 * a02;
+  const c12 = -(a00 * a12 - a01 * a02);
+  const c22 = a00 * a11 - a01 * a01;
+
+  const det = a00 * c00 + a01 * c01 + a02 * c02;
+
+  if (Math.abs(det) > 1e-5) {
+    const px = (c00 * b0 + c01 * b1 + c02 * b2) / det;
+    const py = (c01 * b0 + c11 * b1 + c12 * b2) / det;
+    const pz = (c02 * b0 + c12 * b1 + c22 * b2) / det;
+
+    // Verify triangulated point sits below all marked cameras at a physically plausible height
+    const minCamY = Math.min(...rays.map((r) => r.cy));
+    if (
+      Number.isFinite(px) &&
+      Number.isFinite(py) &&
+      Number.isFinite(pz) &&
+      py < minCamY - 5 &&
+      py > fallbackY - 120 &&
+      py < fallbackY + 120
+    ) {
+      return { localX: px, localY: py, localZ: pz };
+    }
+  }
+
+  // Fallback for nearly-parallel rays: intersect each ray with horizontal plane Y = fallbackY
+  let sumX = 0;
+  let sumZ = 0;
+  let count = 0;
+  for (const r of rays) {
+    if (Math.abs(r.dy) < 1e-6) continue;
+    const t = (fallbackY - r.cy) / r.dy;
+    if (t <= 0) continue;
+    sumX += r.cx + r.dx * t;
+    sumZ += r.cz + r.dz * t;
+    count++;
+  }
+
+  if (count === 0) return null;
+  return {
+    localX: sumX / count,
+    localY: fallbackY,
+    localZ: sumZ / count,
+  };
+}
+
+/**
  * Renders a nadir drone photograph onto an HTMLCanvasElement for a given DroneImage,
  * including high-contrast black/white surveying checkerboard GCP ground targets visible in the terrain!
  */

@@ -90,6 +90,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('us_ft');
   const [selectedCRS, setSelectedCRS] = useState<CRSDefinition>(DEFAULT_CRS);
   const [crsSearch, setCrsSearch] = useState('');
+  const [datumFilter, setDatumFilter] = useState<'all' | 'NAD83' | 'NAD27' | 'NAD83(2011)' | 'WGS84'>('all');
   const [useCustomProj4, setUseCustomProj4] = useState(false);
   const [customName, setCustomName] = useState('Custom Site Projection');
   const [customProj4, setCustomProj4] = useState(
@@ -108,11 +109,14 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
 
   const fullPath = `${baseFolder.replace(/[\\/]+$/, '')}\\${projectName.trim() || 'Untitled'}.tmproj`;
 
-  const filteredCRS = useMemo(() => {
+  const allMatchingCRS = useMemo(() => {
     const q = crsSearch.trim().toLowerCase();
     return CRS_CATALOG.filter((c) => {
-      // Prioritize matching units if no search query
-      if (!q) {
+      if (datumFilter !== 'all' && c.datum !== datumFilter) {
+        return false;
+      }
+      // Prioritize matching units if no search query (except NAD27 State Plane which is ftUS-only)
+      if (!q && datumFilter !== 'NAD27') {
         if (unitSystem === 'us_ft' && c.category === 'state_plane_m') return false;
         if (unitSystem === 'metric' && c.category === 'state_plane_ft') return false;
       }
@@ -120,24 +124,38 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
       return (
         c.name.toLowerCase().includes(q) ||
         c.epsg.toLowerCase().includes(q) ||
+        c.datum.toLowerCase().includes(q) ||
         (c.state && c.state.toLowerCase().includes(q)) ||
         (c.zone && c.zone.toLowerCase().includes(q))
       );
-    }).slice(0, 120);
-  }, [crsSearch, unitSystem]);
+    });
+  }, [crsSearch, unitSystem, datumFilter]);
+
+  const filteredCRS = useMemo(() => allMatchingCRS.slice(0, 150), [allMatchingCRS]);
 
   const handleUnitChange = (nextUnit: UnitSystem) => {
     setUnitSystem(nextUnit);
-    // Automatically flip between State Plane ftUS and Meters equivalent if currently on State Plane
+    // Flip between State Plane ftUS/ft and Meters while preserving the selected datum
     if (selectedCRS.state && selectedCRS.zone) {
       const targetCat = nextUnit === 'us_ft' ? 'state_plane_ft' : 'state_plane_m';
-      const match = CRS_CATALOG.find(
+      const sameDatumMatch = CRS_CATALOG.find(
+        (c) =>
+          c.state === selectedCRS.state &&
+          c.zone === selectedCRS.zone &&
+          c.datum === selectedCRS.datum &&
+          c.category === targetCat
+      );
+      if (sameDatumMatch) {
+        setSelectedCRS(sameDatumMatch);
+        return;
+      }
+      const fallbackMatch = CRS_CATALOG.find(
         (c) =>
           c.state === selectedCRS.state &&
           c.zone === selectedCRS.zone &&
           c.category === targetCat
       );
-      if (match) setSelectedCRS(match);
+      if (fallbackMatch) setSelectedCRS(fallbackMatch);
     }
   };
 
@@ -549,9 +567,39 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                       type="text"
                       value={crsSearch}
                       onChange={(e) => setCrsSearch(e.target.value)}
-                      placeholder="Search State Plane (e.g. Colorado, Texas, California, Ohio) or EPSG code..."
+                      placeholder="Search State Plane (e.g. Virginia, Texas), datum (NAD83, NAD27), or EPSG (2284)..."
                       className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0d1117] border border-white/10 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-500"
                     />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'all', label: 'All Datums' },
+                          { id: 'NAD83', label: 'NAD83' },
+                          { id: 'NAD27', label: 'NAD27' },
+                          { id: 'NAD83(2011)', label: 'NAD83(2011)' },
+                          { id: 'WGS84', label: 'WGS84' },
+                        ] as const
+                      ).map((d) => (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => setDatumFilter(d.id)}
+                          className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                            datumFilter === d.id
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : 'bg-[#0d1117] text-slate-400 hover:text-slate-200 border border-white/8'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                      {allMatchingCRS.length} zones
+                    </span>
                   </div>
 
                   <div className="max-h-[240px] overflow-y-auto rounded-md border border-white/10 bg-[#0d1117] divide-y divide-white/5">
@@ -561,7 +609,14 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                         <button
                           key={crs.id}
                           type="button"
-                          onClick={() => setSelectedCRS(crs)}
+                          onClick={() => {
+                            setSelectedCRS(crs);
+                            if (crs.units === 'us-ft' || crs.units === 'ft') {
+                              setUnitSystem('us_ft');
+                            } else if (crs.units === 'm') {
+                              setUnitSystem('metric');
+                            }
+                          }}
                           className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
                             active ? 'bg-[#1c2838]' : 'hover:bg-[#151d29]'
                           }`}
@@ -578,6 +633,16 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                         </button>
                       );
                     })}
+                    {allMatchingCRS.length > filteredCRS.length && (
+                      <div className="px-3.5 py-2 text-[11px] text-slate-400 text-center bg-[#10151e]">
+                        Showing first {filteredCRS.length} of {allMatchingCRS.length} matches — type a state or EPSG code to narrow results.
+                      </div>
+                    )}
+                    {allMatchingCRS.length === 0 && (
+                      <div className="px-3.5 py-6 text-xs text-slate-400 text-center">
+                        No coordinate systems match the current filters.
+                      </div>
+                    )}
                   </div>
 
                   <div className="px-3.5 py-2.5 rounded bg-[#0d1117] border border-white/8 flex items-center gap-2 text-xs">

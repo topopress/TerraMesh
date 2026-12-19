@@ -54,7 +54,10 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
 
   // CRS Filter & Custom PROJ4 state
   const [crsQuery, setCrsQuery] = useState('');
-  const [crsCategory, setCrsCategory] = useState<'all' | 'state_plane_ft' | 'state_plane_m' | 'utm' | 'custom'>('all');
+  const [crsCategory, setCrsCategory] = useState<
+    'all' | 'state_plane_ft' | 'state_plane_m' | 'utm' | 'geographic'
+  >('all');
+  const [crsDatum, setCrsDatum] = useState<'all' | 'NAD83' | 'NAD27' | 'NAD83(2011)' | 'WGS84'>('all');
   const [customName, setCustomName] = useState('Custom Local Site Transverse Mercator');
   const [customProj4, setCustomProj4] = useState(
     '+proj=tmerc +lat_0=40.0 +lon_0=-105.25 +k=1.0 +x_0=50000 +y_0=50000 +ellps=GRS80 +units=us-ft +no_defs'
@@ -68,18 +71,24 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
   const filteredCRS = useMemo(() => {
     const q = crsQuery.trim().toLowerCase();
     return CRS_CATALOG.filter((c) => {
-      if (crsCategory !== 'all' && crsCategory !== 'custom' && c.category !== crsCategory) {
+      if (crsCategory !== 'all' && c.category !== crsCategory) {
+        return false;
+      }
+      if (crsDatum !== 'all' && c.datum !== crsDatum) {
         return false;
       }
       if (!q) return true;
       return (
         c.name.toLowerCase().includes(q) ||
         c.epsg.toLowerCase().includes(q) ||
+        c.datum.toLowerCase().includes(q) ||
         (c.state && c.state.toLowerCase().includes(q)) ||
         (c.zone && c.zone.toLowerCase().includes(q))
       );
     });
-  }, [crsQuery, crsCategory]);
+  }, [crsQuery, crsCategory, crsDatum]);
+
+  const visibleCRS = useMemo(() => filteredCRS.slice(0, 150), [filteredCRS]);
 
   const sampleProjection = useMemo(
     () =>
@@ -264,18 +273,45 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                     type="text"
                     value={crsQuery}
                     onChange={(e) => setCrsQuery(e.target.value)}
-                    placeholder="Search state (e.g. Texas, California, Florida), zone, or EPSG..."
+                    placeholder="Search state (e.g. Virginia, Texas), datum (NAD83, NAD27), or EPSG (2284)..."
                     className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0d1117] border border-white/10 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-amber-500"
                   />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 mr-1">Datum:</span>
+                  {(
+                    [
+                      { id: 'all', label: 'All Datums' },
+                      { id: 'NAD83', label: 'NAD83 (Standard)' },
+                      { id: 'NAD27', label: 'NAD27 (Standard)' },
+                      { id: 'NAD83(2011)', label: 'NAD83(2011)' },
+                      { id: 'WGS84', label: 'WGS84' },
+                    ] as const
+                  ).map((d) => (
+                    <button
+                      key={d.id}
+                      onClick={() => setCrsDatum(d.id)}
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                        crsDatum === d.id
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                          : 'bg-[#0d1117] text-slate-400 hover:text-slate-200 border border-transparent'
+                      }`}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 mr-1">Type:</span>
                   {(
                     [
                       { id: 'all', label: 'All Projections' },
-                      { id: 'state_plane_ft', label: 'State Plane (ftUS)' },
+                      { id: 'state_plane_ft', label: 'State Plane (ftUS/ft)' },
                       { id: 'state_plane_m', label: 'State Plane (Meters)' },
                       { id: 'utm', label: 'UTM Zones' },
+                      { id: 'geographic', label: 'Geographic' },
                     ] as const
                   ).map((cat) => (
                     <button
@@ -283,7 +319,7 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                       onClick={() => setCrsCategory(cat.id)}
                       className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
                         crsCategory === cat.id
-                          ? 'bg-[#253143] text-amber-300'
+                          ? 'bg-[#253143] text-teal-300'
                           : 'bg-[#0d1117] text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -294,7 +330,7 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
               </div>
 
               <div className="max-h-[480px] overflow-y-auto divide-y divide-white/6">
-                {filteredCRS.map((crs) => {
+                {visibleCRS.map((crs) => {
                   const isActive = activeCRS.id === crs.id;
                   return (
                     <button
@@ -319,6 +355,16 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                     </button>
                   );
                 })}
+                {filteredCRS.length > visibleCRS.length && (
+                  <div className="px-4 py-2.5 text-[11px] text-slate-400 bg-[#10151e] text-center">
+                    Showing first {visibleCRS.length} of {filteredCRS.length} matching zones — type a state, datum, or EPSG code to narrow results.
+                  </div>
+                )}
+                {filteredCRS.length === 0 && (
+                  <div className="px-4 py-8 text-xs text-slate-400 text-center">
+                    No coordinate systems match the current filters.
+                  </div>
+                )}
               </div>
             </div>
 

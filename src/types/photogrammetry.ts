@@ -105,10 +105,18 @@ export interface GroundControlPoint {
   id: string;
   label: string;
   type: '3d_gcp' | '2d_gcp' | 'checkpoint';
-  // Stored in WGS84 + ellipsoidal/orthometric meters, projected dynamically into active CRS
+  // Stored in WGS84 + elevation in meters for cross-CRS reprojection & local scene alignment
   lat: number;
   lon: number;
   elevationM: number;
+  // Original coordinates in the CRS the GCP was imported/entered in (prevents double conversion & drift)
+  sourceCoords?: {
+    crsId: string;
+    easting: number;
+    northing: number;
+    elevation: number;
+    unitLabel: string;
+  };
   // Local scene coordinates (meters relative to survey center)
   localX: number;
   localY: number;

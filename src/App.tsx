@@ -356,12 +356,20 @@ export default function App() {
   // Finish New Project Wizard
   const handleWizardFinish = (res: NewProjectWizardResult) => {
     const newId = `proj_${Date.now()}`;
-    const originLat = res.images[0]?.lat ?? 40.015;
-    const originLon = res.images[0]?.lon ?? -105.2705;
-    const baseElevationM =
-      res.images[0]?.altitudeM !== undefined
-        ? Math.max(0, Math.round(res.images[0].altitudeM - 68))
-        : 1640;
+    const imgCount = res.images.length;
+    const originLat =
+      imgCount > 0
+        ? res.images.reduce((sum, img) => sum + img.lat, 0) / imgCount
+        : 40.015;
+    const originLon =
+      imgCount > 0
+        ? res.images.reduce((sum, img) => sum + img.lon, 0) / imgCount
+        : -105.2705;
+    const meanAltM =
+      imgCount > 0
+        ? res.images.reduce((sum, img) => sum + img.altitudeM, 0) / imgCount
+        : 1708;
+    const baseElevationM = Math.max(0, Math.round(meanAltM - 68));
 
     const freshTerrain = buildTerrainDataset({
       name: res.name,
