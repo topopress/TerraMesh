@@ -34,9 +34,16 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
     <div className="flex flex-col w-screen h-screen bg-[#0d1117] text-slate-100 overflow-hidden">
       {/* Minimal Workstation Title Bar */}
       <header className="h-14 shrink-0 flex items-center justify-between gap-8 px-6 border-b border-white/8 bg-[#141a23]">
-        <span className="text-base font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
-          TerraMesh
-        </span>
+        <div className="inline-flex items-center gap-2 whitespace-nowrap shrink-0">
+          <img
+            src={`${import.meta.env.BASE_URL}assets/aistudio/mesh_only_f24e297d.png`}
+            alt="TerraMesh logo"
+            className="h-8 w-8 object-contain shrink-0"
+          />
+          <span className="text-base font-bold tracking-tight text-slate-100">
+            TerraMesh
+          </span>
+        </div>
         <div className="hidden sm:flex items-center gap-6 text-xs text-slate-400">
           <span className="whitespace-nowrap">Photogrammetry &amp; Mapping Workstation</span>
           <span className="text-slate-600" aria-hidden="true">·</span>

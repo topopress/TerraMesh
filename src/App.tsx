@@ -660,9 +660,14 @@ export default function App() {
         <button
           onClick={() => setProjectLoaded(false)}
           title="Return to Project Start Screen"
-          className="text-base font-bold tracking-tight text-slate-100 hover:text-amber-400 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 text-base font-bold tracking-tight text-slate-100 hover:text-amber-400 transition-colors whitespace-nowrap shrink-0"
         >
-          TerraMesh
+          <img
+            src={`${import.meta.env.BASE_URL}assets/aistudio/mesh_only_f24e297d.png`}
+            alt="TerraMesh logo"
+            className="h-8 w-8 object-contain shrink-0"
+          />
+          <span>TerraMesh</span>
         </button>
 
         <nav className="flex items-center gap-6 overflow-x-auto">
