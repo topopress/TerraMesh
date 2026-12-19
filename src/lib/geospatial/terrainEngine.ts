@@ -579,6 +579,146 @@ export function renderDroneImageCanvas(
 }
 
 /**
+ * Renders a crisp, bilinearly-sampled zoomed sub-window [uMin..uMax, vMin..vMax] of a synthetic
+ * nadir drone image directly at canvas resolution, scaling physical checkerboard GCP targets cleanly.
+ */
+export function renderDroneImagePatch(
+  canvas: HTMLCanvasElement,
+  img: DroneImage,
+  terrain: TerrainDataset,
+  gcps: GroundControlPoint[],
+  uMin: number,
+  uMax: number,
+  vMin: number,
+  vMax: number
+): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  const uSpan = Math.max(0.001, uMax - uMin);
+  const vSpan = Math.max(0.001, vMax - vMin);
+
+  const imgData = ctx.createImageData(w, h);
+  const data = imgData.data;
+
+  const groundH = sampleTerrainElevation(terrain, img.localX, img.localZ);
+  const dy = Math.max(15, img.localY - groundH);
+  const halfFootprintX = dy * 0.71;
+  const halfFootprintZ = dy * 0.53;
+  const rad = (img.kappaDeg * Math.PI) / 180;
+  const cosK = Math.cos(rad);
+  const sinK = Math.sin(rad);
+
+  const { widthM, depthM, gridCols, gridRows, rgbColors, elevations } = terrain;
+  const maxC = gridCols - 1;
+  const maxR = gridRows - 1;
+
+  for (let py = 0; py < h; py++) {
+    const v = vMin + (py / Math.max(1, h - 1)) * vSpan;
+    const localRz = (v - 0.5) * 2 * halfFootprintZ;
+    for (let px = 0; px < w; px++) {
+      const u = uMin + (px / Math.max(1, w - 1)) * uSpan;
+      const outIdx = (py * w + px) * 4;
+
+      if (u < 0 || u > 1 || v < 0 || v > 1) {
+        data[outIdx] = 10;
+        data[outIdx + 1] = 14;
+        data[outIdx + 2] = 20;
+        data[outIdx + 3] = 255;
+        continue;
+      }
+
+      const localRx = (u - 0.5) * 2 * halfFootprintX;
+      const wx = img.localX + localRx * cosK - localRz * sinK;
+      const wz = img.localZ + localRx * sinK + localRz * cosK;
+
+      const fx = Math.max(0, Math.min(maxC, ((wx + widthM / 2) / widthM) * maxC));
+      const fz = Math.max(0, Math.min(maxR, ((wz + depthM / 2) / depthM) * maxR));
+
+      const c0 = Math.min(maxC - 1, Math.floor(fx));
+      const r0 = Math.min(maxR - 1, Math.floor(fz));
+      const c1 = c0 + 1;
+      const r1 = r0 + 1;
+      const tx = fx - c0;
+      const tz = fz - r0;
+
+      const i00 = r0 * gridCols + c0;
+      const i10 = r0 * gridCols + c1;
+      const i01 = r1 * gridCols + c0;
+      const i11 = r1 * gridCols + c1;
+
+      const cr =
+        (rgbColors[i00 * 3] * (1 - tx) + rgbColors[i10 * 3] * tx) * (1 - tz) +
+        (rgbColors[i01 * 3] * (1 - tx) + rgbColors[i11 * 3] * tx) * tz;
+      const cg =
+        (rgbColors[i00 * 3 + 1] * (1 - tx) + rgbColors[i10 * 3 + 1] * tx) * (1 - tz) +
+        (rgbColors[i01 * 3 + 1] * (1 - tx) + rgbColors[i11 * 3 + 1] * tx) * tz;
+      const cb =
+        (rgbColors[i00 * 3 + 2] * (1 - tx) + rgbColors[i10 * 3 + 2] * tx) * (1 - tz) +
+        (rgbColors[i01 * 3 + 2] * (1 - tx) + rgbColors[i11 * 3 + 2] * tx) * tz;
+
+      const hL = elevations[r0 * gridCols + Math.max(0, c0 - 1)];
+      const hR = elevations[r0 * gridCols + Math.min(maxC, c0 + 1)];
+      const hU = elevations[Math.max(0, r0 - 1) * gridCols + c0];
+      const hD = elevations[Math.min(maxR, r0 + 1) * gridCols + c0];
+      const hillshade = Math.max(0.62, Math.min(1.22, 0.96 + (hL - hR) * 0.22 + (hU - hD) * 0.22));
+
+      // Fine procedural gravel/soil grain so zoomed patches feel sharp and photorealistic
+      const grain = (smoothNoise(wx * 2.4, wz * 2.4) - 0.5) * 14;
+      const distCorner = Math.hypot(u - 0.5, v - 0.5);
+      const vignette = 1 - distCorner * distCorner * 0.24;
+      const mul = hillshade * vignette;
+
+      data[outIdx] = Math.max(0, Math.min(255, Math.round(cr * mul + grain)));
+      data[outIdx + 1] = Math.max(0, Math.min(255, Math.round(cg * mul + grain)));
+      data[outIdx + 2] = Math.max(0, Math.min(255, Math.round(cb * mul + grain)));
+      data[outIdx + 3] = 255;
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+
+  // Draw crisp physical black-and-white surveying checkerboard targets scaled accurately to patch zoom
+  const zoomScale = 1 / uSpan;
+  for (const gcp of gcps) {
+    const proj = projectWorldToDroneImage(gcp.localX, gcp.localY, gcp.localZ, img);
+    if (!proj) continue;
+    if (proj.u < uMin - 0.08 || proj.u > uMax + 0.08 || proj.v < vMin - 0.08 || proj.v > vMax + 0.08) {
+      continue;
+    }
+    const cx = ((proj.u - uMin) / uSpan) * w;
+    const cy = ((proj.v - vMin) / vSpan) * h;
+    // Physical ~1.0m checkerboard pad scaled to the current patch zoom
+    const targetHalf = Math.max(6, Math.min(48, w * 0.011 * zoomScale));
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(rad * 0.5);
+    // Subtle ground drop shadow
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+    ctx.fillRect(-targetHalf + 1.5, -targetHalf + 1.5, targetHalf * 2, targetHalf * 2);
+    // White square pad
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(-targetHalf, -targetHalf, targetHalf * 2, targetHalf * 2);
+    // Black alternating quadrants
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(-targetHalf, -targetHalf, targetHalf, targetHalf);
+    ctx.fillRect(0, 0, targetHalf, targetHalf);
+    // Thin white border around target pad
+    ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(-targetHalf, -targetHalf, targetHalf * 2, targetHalf * 2);
+    // High-vis survey nail center
+    ctx.fillStyle = '#f59e0b';
+    ctx.beginPath();
+    ctx.arc(0, 0, Math.max(1.5, targetHalf * 0.1), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+/**
  * Generates an HTMLCanvasElement containing the full high-res 2D Orthomosaic or DSM/Hillshade.
  */
 export function renderOrthomosaicCanvas(
