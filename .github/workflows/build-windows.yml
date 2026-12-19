@@ -22,10 +22,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Install application dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Build production web bundle for Electron
         env:
@@ -33,10 +32,15 @@ jobs:
         run: npm run build
 
       - name: Install Electron & electron-builder for Windows packaging
-        run: npm install --no-save electron@33 electron-builder@25
+        run: npm install --save-dev --no-audit --no-fund electron@33 electron-builder@25
 
       - name: Package Windows NSIS Setup & Portable EXE
-        run: npx electron-builder --win --x64 --config electron-builder.json
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npx electron-builder --win --x64 --config electron-builder.json --publish never
+
+      - name: List generated Windows executables
+        run: dir release
 
       - name: Upload Windows EXE build artifacts
         uses: actions/upload-artifact@v4

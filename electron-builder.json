@@ -2,18 +2,22 @@
   "appId": "com.terramesh.photogrammetry",
   "productName": "TerraMesh",
   "copyright": "Copyright © 2026 TerraMesh",
+  "npmRebuild": false,
+  "buildDependenciesFromSource": false,
   "directories": {
     "output": "release"
   },
   "files": [
     "dist/**/*",
     "electron/**/*",
-    "package.json"
+    "package.json",
+    "!node_modules/**/*"
   ],
   "extraMetadata": {
     "main": "electron/main.cjs"
   },
   "win": {
+    "signAndEditExecutable": false,
     "target": [
       {
         "target": "nsis",
