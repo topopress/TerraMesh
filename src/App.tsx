@@ -31,17 +31,23 @@ import type {
   UnitSystem,
   WorkspaceTab,
 } from './types/photogrammetry';
-import { CRS_CATALOG, DEFAULT_CRS, wgs84ToLocal } from './lib/geospatial/crsDatabase';
+import { CRS_CATALOG, DEFAULT_CRS } from './lib/geospatial/crsDatabase';
 import { parseJpegExif } from './lib/geospatial/exifParser';
-import { buildTerrainDataset } from './lib/geospatial/terrainEngine';
+import { buildEmptyTerrainDataset } from './lib/geospatial/terrainEngine';
 import { generateContours } from './lib/geospatial/contours';
 import { computeMeasurementMetrics } from './lib/geospatial/measurements';
 import {
   CAMERA_PRESETS,
   DEFAULT_ROLLING_SHUTTER,
   detectGPUHardware,
-  runAutoCameraCalibration,
 } from './lib/geospatial/cameraCalibration';
+import {
+  computeFlightLocalLayout,
+  reoptimizeBundleWithGcps,
+  runStep1InitialSfM,
+  runStep2DenseMVS,
+  runStep3OrthomosaicAndDSM,
+} from './lib/photogrammetry/sfmEngine';
 import { triggerFileDownload } from './lib/exporters/orthoExporter';
 import { ProjectStartScreen } from './components/ProjectStartScreen';
 import { NewProjectWizard, type NewProjectWizardResult } from './components/NewProjectWizard';
@@ -153,7 +159,7 @@ export default function App() {
   // Geospatial Project Data
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('us_ft');
   const [activeCRS, setActiveCRS] = useState<CRSDefinition>(DEFAULT_CRS);
-  const [terrain, setTerrain] = useState<TerrainDataset>(() => buildTerrainDataset());
+  const [terrain, setTerrain] = useState<TerrainDataset>(() => buildEmptyTerrainDataset());
   const [images, setImages] = useState<DroneImage[]>([]);
   const [gcps, setGcps] = useState<GroundControlPoint[]>([]);
   const [selectedGcpId, setSelectedGcpId] = useState<string | null>(null);
@@ -215,12 +221,14 @@ export default function App() {
     });
   };
 
-  // Run selected 3-step photogrammetry pipeline sequentially (Step 1 -> Step 2 -> Step 3)
+  // Run selected 3-step REAL photogrammetry pipeline sequentially (Step 1 SfM -> Step 2 MVS -> Step 3 True Ortho)
   const executeSelectedSteps = async (
     overrideSteps?: StepSelection,
     overrideTerrain?: TerrainDataset,
     overrideCamera?: CameraIntrinsics,
-    overrideRS?: RollingShutterState
+    overrideRS?: RollingShutterState,
+    overrideImages?: DroneImage[],
+    overrideGcps?: GroundControlPoint[]
   ) => {
     const stepsToRun = overrideSteps ?? selectedSteps;
     const queue: ProcessingStepKey[] = [];
@@ -229,103 +237,146 @@ export default function App() {
     if (stepsToRun.step3) queue.push('step3');
     if (queue.length === 0) return;
 
-    cancelProcessRef.current = false;
-    setIsProcessing(true);
-    setProgressPct(4);
-
-    const delay = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
+    let currentImages = overrideImages ?? images;
+    let currentGcps = overrideGcps ?? gcps;
     let currentTerrain = overrideTerrain ?? terrain;
     let currentCam = overrideCamera ?? camera;
     let currentRS = overrideRS ?? rollingShutter;
-    let updatedCompletion: StepCompletion = { ...completedSteps };
 
-    for (let idx = 0; idx < queue.length; idx++) {
-      if (cancelProcessRef.current) break;
-      const stepKey = queue[idx];
-      const basePct = (idx / queue.length) * 100;
-      const slice = 100 / queue.length;
-      setRunningStep(stepKey);
-
-      if (stepKey === 'step1') {
-        setStatusDetail('Step 1/3 — Extracting SIFT/AKAZE keypoints & matching overlapping drone pairs...');
-        setProgressPct(basePct + slice * 0.25);
-        await delay(320);
-        if (cancelProcessRef.current) break;
-
-        setStatusDetail('Step 1/3 — Running automatic camera calibration & linear rolling shutter compensation...');
-        setProgressPct(basePct + slice * 0.65);
-        const solved = runAutoCameraCalibration(currentCam, currentRS);
-        currentCam = solved.camera;
-        currentRS = solved.rollingShutter;
-        setCamera(currentCam);
-        setRollingShutter(currentRS);
-        await delay(280);
-        if (cancelProcessRef.current) break;
-
-        setStatusDetail('Step 1/3 — Optimizing bundle adjustment & calibrating camera poses...');
-        setProgressPct(basePct + slice * 0.92);
-        setImages((prev) => prev.map((img) => ({ ...img, calibrated: true })));
-        setGcps((prev) =>
-          prev.map((g) => ({
-            ...g,
-            errorXm: Number((Math.max(0.005, Math.abs(g.errorXm) * 0.72)).toFixed(4)),
-            errorYm: Number((Math.max(0.005, Math.abs(g.errorYm) * 0.72)).toFixed(4)),
-            errorZm: Number((Math.max(0.008, Math.abs(g.errorZm) * 0.75)).toFixed(4)),
-          }))
-        );
-        updatedCompletion = { ...updatedCompletion, step1: true };
-        setCompletedSteps(updatedCompletion);
-        setLayers((prev) => ({ ...prev, cameras: true, tiePoints: true }));
-        await delay(180);
-      } else if (stepKey === 'step2') {
-        setStatusDetail('Step 2/3 — Running GPU Multi-View Stereo dense point cloud matching...');
-        setProgressPct(basePct + slice * 0.35);
-        await delay(360);
-        if (cancelProcessRef.current) break;
-
-        setStatusDetail('Step 2/3 — Filtering classified point cloud (LAS) & triangulating 3D textured mesh (SLPK)...');
-        setProgressPct(basePct + slice * 0.8);
-        const nextTerrain = buildTerrainDataset({
-          name: projectName,
-          originLat: currentTerrain.originLat,
-          originLon: currentTerrain.originLon,
-          baseElevationM: currentTerrain.baseElevationM,
-          gsdCmPx: Number(
-            Math.max(
-              0.85,
-              (68 * currentCam.sensorWidthMm * 100) /
-                (currentCam.focalLengthMm * currentCam.imageWidthPx)
-            ).toFixed(2)
-          ),
-        });
-        currentTerrain = nextTerrain;
-        setTerrain(nextTerrain);
-        setMeasurements((prev) =>
-          prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
-        );
-        updatedCompletion = { ...updatedCompletion, step1: true, step2: true };
-        setCompletedSteps(updatedCompletion);
-        setLayers((prev) => ({ ...prev, denseCloud: true, mesh: true }));
-        await delay(220);
-      } else if (stepKey === 'step3') {
-        setStatusDetail('Step 3/3 — Generating Digital Surface Model (DSM) & transparent RGBA orthomosaic...');
-        setProgressPct(basePct + slice * 0.45);
-        await delay(340);
-        if (cancelProcessRef.current) break;
-
-        setStatusDetail('Step 3/3 — Extracting Marching Squares contours & preparing GeoTIFF / JPG+JGW outputs...');
-        setProgressPct(basePct + slice * 0.88);
-        updatedCompletion = { ...updatedCompletion, step1: true, step2: true, step3: true };
-        setCompletedSteps(updatedCompletion);
-        setLayers((prev) => ({ ...prev, contours: true }));
-        await delay(200);
-      }
+    if (currentImages.length === 0) {
+      setStatusDetail('No images loaded. Add drone photographs to process.');
+      return;
     }
 
-    setProgressPct(100);
-    setRunningStep(null);
-    setIsProcessing(false);
-    setStatusDetail('');
+    const hasPixels = currentImages.some((im) => Boolean(im.previewUrl));
+    if (!hasPixels) {
+      setStatusDetail(
+        'Original image files are not attached to this saved snapshot. Re-add your drone photos in Export -> Add Drone Images to run processing.'
+      );
+      return;
+    }
+
+    cancelProcessRef.current = false;
+    setIsProcessing(true);
+    setProgressPct(2);
+
+    let updatedCompletion: StepCompletion = { ...completedSteps };
+
+    try {
+      for (let idx = 0; idx < queue.length; idx++) {
+        if (cancelProcessRef.current) break;
+        const stepKey = queue[idx];
+        const basePct = (idx / queue.length) * 100;
+        const slice = 100 / queue.length;
+        setRunningStep(stepKey);
+
+        const stepCallbacks = {
+          isCancelled: () => cancelProcessRef.current,
+          onProgress: (stepPct: number, detail: string) => {
+            setProgressPct(Math.min(99, basePct + (stepPct / 100) * slice));
+            setStatusDetail(detail);
+          },
+        };
+
+        if (stepKey === 'step1') {
+          const sfmRes = await runStep1InitialSfM(
+            currentImages,
+            currentTerrain,
+            currentGcps,
+            currentCam,
+            currentRS,
+            projectTemplate,
+            stepCallbacks
+          );
+          if (cancelProcessRef.current) break;
+
+          currentImages = sfmRes.images;
+          currentTerrain = sfmRes.terrain;
+          currentGcps = sfmRes.gcps;
+          currentCam = sfmRes.camera;
+          currentRS = sfmRes.rollingShutter;
+
+          setImages(currentImages);
+          setTerrain(currentTerrain);
+          setGcps(currentGcps);
+          setCamera(currentCam);
+          setRollingShutter(currentRS);
+          updatedCompletion = { step1: true, step2: false, step3: false };
+          setCompletedSteps(updatedCompletion);
+          setLayers((prev) => ({ ...prev, cameras: true, tiePoints: true }));
+        } else if (stepKey === 'step2') {
+          // Ensure Step 1 has produced calibrated poses if user jumps straight to Step 2
+          if (!updatedCompletion.step1 && currentTerrain.tiePointCount === 0) {
+            const sfmRes = await runStep1InitialSfM(
+              currentImages,
+              currentTerrain,
+              currentGcps,
+              currentCam,
+              currentRS,
+              projectTemplate,
+              {
+                isCancelled: () => cancelProcessRef.current,
+                onProgress: (p, d) => {
+                  setProgressPct(Math.min(99, basePct + (p / 100) * slice * 0.35));
+                  setStatusDetail(d);
+                },
+              }
+            );
+            if (cancelProcessRef.current) break;
+            currentImages = sfmRes.images;
+            currentTerrain = sfmRes.terrain;
+            currentGcps = sfmRes.gcps;
+            currentCam = sfmRes.camera;
+            currentRS = sfmRes.rollingShutter;
+            setImages(currentImages);
+            setGcps(currentGcps);
+            setCamera(currentCam);
+            setRollingShutter(currentRS);
+          }
+
+          const nextTerrain = await runStep2DenseMVS(
+            currentImages,
+            currentTerrain,
+            currentGcps,
+            currentCam,
+            projectTemplate,
+            stepCallbacks
+          );
+          if (cancelProcessRef.current) break;
+
+          currentTerrain = nextTerrain;
+          setTerrain(nextTerrain);
+          setMeasurements((prev) =>
+            prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
+          );
+          updatedCompletion = { ...updatedCompletion, step1: true, step2: true };
+          setCompletedSteps(updatedCompletion);
+          setLayers((prev) => ({ ...prev, denseCloud: true, mesh: true }));
+        } else if (stepKey === 'step3') {
+          const nextTerrain = await runStep3OrthomosaicAndDSM(
+            currentImages,
+            currentTerrain,
+            currentCam,
+            projectTemplate,
+            stepCallbacks
+          );
+          if (cancelProcessRef.current) break;
+
+          currentTerrain = nextTerrain;
+          setTerrain(nextTerrain);
+          updatedCompletion = { ...updatedCompletion, step1: true, step2: true, step3: true };
+          setCompletedSteps(updatedCompletion);
+          setLayers((prev) => ({ ...prev, contours: true }));
+        }
+      }
+    } finally {
+      setProgressPct(cancelProcessRef.current ? 0 : 100);
+      setRunningStep(null);
+      setIsProcessing(false);
+      if (cancelProcessRef.current) {
+        setStatusDetail('Processing cancelled.');
+      }
+    }
 
     // Update saved project summary progress
     if (projectId) {
@@ -335,7 +386,7 @@ export default function App() {
         locationPath: projectPath,
         createdAt: new Date().toISOString(),
         modifiedAt: new Date().toISOString(),
-        imageCount: images.length,
+        imageCount: currentImages.length,
         crsEpsg: activeCRS.epsg,
         crsName: activeCRS.name,
         unitSystem,
@@ -346,8 +397,8 @@ export default function App() {
         originLat: currentTerrain.originLat,
         originLon: currentTerrain.originLon,
         baseElevationM: currentTerrain.baseElevationM,
-        images,
-        gcps,
+        images: currentImages,
+        gcps: currentGcps,
         measurements,
       });
     }
@@ -365,20 +416,25 @@ export default function App() {
       imgCount > 0
         ? res.images.reduce((sum, img) => sum + img.lon, 0) / imgCount
         : -105.2705;
-    const meanAltM =
+    const meanAbsAltM =
       imgCount > 0
         ? res.images.reduce((sum, img) => sum + img.altitudeM, 0) / imgCount
-        : 1708;
-    const baseElevationM = Math.max(0, Math.round(meanAltM - 68));
+        : 100;
+    const meanRelAltM =
+      imgCount > 0
+        ? res.images.reduce((sum, img) => sum + (img.relativeAltitudeM ?? img.localY ?? 65), 0) /
+          imgCount
+        : 65;
+    const baseElevationM = Number(Math.max(0, meanAbsAltM - meanRelAltM).toFixed(2));
 
-    const freshTerrain = buildTerrainDataset({
+    const uncalibratedImgs = res.images.map((i) => ({ ...i, calibrated: false }));
+    const freshTerrain = buildEmptyTerrainDataset({
       name: res.name,
       originLat,
       originLon,
       baseElevationM,
+      images: uncalibratedImgs,
     });
-
-    const uncalibratedImgs = res.images.map((i) => ({ ...i, calibrated: false }));
 
     setOpenError(null);
     setProjectId(newId);
@@ -392,6 +448,7 @@ export default function App() {
     setGcps([]);
     setSelectedGcpId(null);
     setMeasurements([]);
+    setStatusDetail('');
     setSiteCalibration((prev) => ({
       ...prev,
       enabled: false,
@@ -441,7 +498,14 @@ export default function App() {
 
     if (res.startImmediately) {
       window.setTimeout(() => {
-        executeSelectedSteps(res.initialStepSelection, freshTerrain, camera, rollingShutter);
+        executeSelectedSteps(
+          res.initialStepSelection,
+          freshTerrain,
+          camera,
+          rollingShutter,
+          uncalibratedImgs,
+          []
+        );
       }, 150);
     }
   };
@@ -458,16 +522,17 @@ export default function App() {
       DEFAULT_CRS;
 
     const snapshot = loadProjectSnapshot(summary.id);
-    const loadedTerrain = buildTerrainDataset({
+    const loadedImgs = (snapshot?.images ?? []).map((im) => ({
+      ...im,
+      calibrated: false,
+    }));
+    const loadedTerrain = buildEmptyTerrainDataset({
       name: summary.name,
       originLat: snapshot?.originLat ?? 40.015,
       originLon: snapshot?.originLon ?? -105.2705,
-      baseElevationM: snapshot?.baseElevationM ?? 1640,
+      baseElevationM: snapshot?.baseElevationM ?? 0,
+      images: loadedImgs,
     });
-    const loadedImgs = (snapshot?.images ?? []).map((im) => ({
-      ...im,
-      calibrated: summary.completedSteps.step1,
-    }));
     const loadedGcps = snapshot?.gcps ?? [];
     const loadedMeasurements = snapshot?.measurements ?? [];
 
@@ -483,15 +548,8 @@ export default function App() {
     setGcps(loadedGcps);
     setSelectedGcpId(loadedGcps[0]?.id ?? null);
     setMeasurements(loadedMeasurements);
-    setCompletedSteps(summary.completedSteps);
-    setSelectedSteps({
-      step1: !summary.completedSteps.step1,
-      step2: !summary.completedSteps.step2,
-      step3: !summary.completedSteps.step3,
-    });
-    if (summary.completedSteps.step1 && summary.completedSteps.step2 && summary.completedSteps.step3) {
-      setSelectedSteps({ step1: true, step2: true, step3: true });
-    }
+    setCompletedSteps({ step1: false, step2: false, step3: false });
+    setSelectedSteps({ step1: true, step2: true, step3: true });
     setProjectLoaded(true);
     setActiveTab('raycloud');
   };
@@ -508,18 +566,15 @@ export default function App() {
       const name = parsed.name || file.name.replace(/\.tmproj$/i, '');
       const crs: CRSDefinition = parsed.crs || DEFAULT_CRS;
       const units: UnitSystem = parsed.unitSystem || 'us_ft';
-      const doneSteps: StepCompletion = parsed.completedSteps || {
-        step1: false,
-        step2: false,
-        step3: false,
-      };
-      const loadedTerrain = buildTerrainDataset({
+      const doneSteps: StepCompletion = { step1: false, step2: false, step3: false };
+      const loadedImgs: DroneImage[] = Array.isArray(parsed.images) ? parsed.images : [];
+      const loadedTerrain = buildEmptyTerrainDataset({
         name,
         originLat: parsed.originLat ?? 40.015,
         originLon: parsed.originLon ?? -105.2705,
-        baseElevationM: parsed.baseElevationM ?? 1640,
+        baseElevationM: parsed.baseElevationM ?? 0,
+        images: loadedImgs,
       });
-      const loadedImgs: DroneImage[] = Array.isArray(parsed.images) ? parsed.images : [];
       const loadedGcps: GroundControlPoint[] = Array.isArray(parsed.gcps) ? parsed.gcps : [];
       const loadedMeasurements: MeasurementItem[] = Array.isArray(parsed.measurements)
         ? parsed.measurements
@@ -611,7 +666,14 @@ export default function App() {
 
   const handleUploadDroneFiles = async (fileList: FileList) => {
     const files = Array.from(fileList);
-    const parsedImages: DroneImage[] = [];
+    if (files.length === 0) return;
+
+    const rawItems: Array<{
+      file: File;
+      exif: ReturnType<typeof parseJpegExif>;
+      previewUrl: string;
+      dims: { w: number; h: number };
+    }> = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
@@ -629,65 +691,76 @@ export default function App() {
         img.onerror = () => resolve({ w: 4000, h: 3000 });
         img.src = previewUrl;
       });
-
-      const fallbackX = -55 + ((i % 6) / 5) * 110;
-      const fallbackZ = -40 + (Math.floor(i / 6) / Math.max(1, Math.ceil(files.length / 6) - 1)) * 80;
-      const localCoords =
-        exif.lat !== undefined && exif.lon !== undefined
-          ? wgs84ToLocal(
-              exif.lat,
-              exif.lon,
-              exif.altitudeM ?? terrain.baseElevationM + 68,
-              terrain.originLat,
-              terrain.originLon,
-              terrain.baseElevationM
-            )
-          : { localX: fallbackX, localY: 68, localZ: fallbackZ };
-
-      parsedImages.push({
-        id: `upload_${Date.now()}_${i}`,
-        filename: file.name,
-        width: dims.w,
-        height: dims.h,
-        lat: exif.lat ?? terrain.originLat,
-        lon: exif.lon ?? terrain.originLon,
-        altitudeM: exif.altitudeM ?? terrain.baseElevationM + 68,
-        localX: Math.max(-85, Math.min(85, localCoords.localX)),
-        localY: Math.max(25, Math.min(130, localCoords.localY)),
-        localZ: Math.max(-70, Math.min(70, localCoords.localZ)),
-        omegaDeg: 0.4,
-        phiDeg: -0.3,
-        kappaDeg: (i % 2) * 180,
-        focalLengthMm: exif.focalLengthMm ?? camera.focalLengthMm,
-        cameraModel: [exif.make, exif.model].filter(Boolean).join(' ') || camera.name,
-        timestamp: exif.dateTime ?? new Date().toISOString(),
-        calibrated: false,
-        previewUrl,
-        isUserUpload: true,
-        keypointsCount: 22400 + ((i * 1973) % 8500),
-      });
+      rawItems.push({ file, exif, previewUrl, dims });
     }
 
+    const layout = computeFlightLocalLayout(
+      rawItems.map((r) => ({
+        lat: r.exif.lat,
+        lon: r.exif.lon,
+        altitudeM: r.exif.altitudeM,
+        relativeAltitudeM: r.exif.relativeAltitudeM,
+        gimbalYawDeg: r.exif.gimbalYawDeg,
+        flightYawDeg: r.exif.flightYawDeg,
+      })),
+      terrain.originLat,
+      terrain.originLon
+    );
+
+    const parsedImages: DroneImage[] = rawItems.map((item, i) => {
+      const pos = layout.positions[i];
+      return {
+        id: `upload_${Date.now()}_${i}`,
+        filename: item.file.name,
+        width: item.dims.w,
+        height: item.dims.h,
+        lat: pos.lat,
+        lon: pos.lon,
+        altitudeM: pos.altitudeM,
+        relativeAltitudeM: item.exif.relativeAltitudeM,
+        localX: pos.localX,
+        localY: pos.localY,
+        localZ: pos.localZ,
+        omegaDeg: item.exif.gimbalPitchDeg !== undefined ? item.exif.gimbalPitchDeg + 90 : 0,
+        phiDeg: item.exif.gimbalRollDeg ?? 0,
+        kappaDeg: pos.kappaDeg,
+        focalLengthMm: item.exif.focalLengthMm ?? camera.focalLengthMm,
+        focalLength35mm: item.exif.focalLength35mm,
+        cameraModel: [item.exif.make, item.exif.model].filter(Boolean).join(' ') || camera.name,
+        timestamp: item.exif.dateTime ?? new Date().toISOString(),
+        calibrated: false,
+        previewUrl: item.previewUrl,
+        isUserUpload: true,
+        keypointsCount: 0,
+      };
+    });
+
     if (parsedImages.length > 0) {
-      setImages((prev) => [...parsedImages, ...prev]);
+      setImages((prev) => {
+        // If existing images were snapshot placeholders without pixels, replace them with uploaded files
+        const keepPrev = prev.filter((im) => Boolean(im.previewUrl));
+        const combined = [...keepPrev, ...parsedImages];
+        if (!completedSteps.step2) {
+          setTerrain(
+            buildEmptyTerrainDataset({
+              name: projectName,
+              originLat: layout.originLat,
+              originLon: layout.originLon,
+              baseElevationM: layout.baseElevationM,
+              images: combined,
+            })
+          );
+        }
+        return combined;
+      });
     }
   };
 
   const handleReoptimizeBundle = () => {
-    setGcps((prev) =>
-      prev.map((g) => {
-        const markBoost = Math.max(0.35, 1 - g.marks.length * 0.08);
-        return {
-          ...g,
-          errorXm: Number(Math.max(0.004, Math.abs(g.errorXm) * markBoost).toFixed(4)),
-          errorYm: Number(Math.max(0.004, Math.abs(g.errorYm) * markBoost).toFixed(4)),
-          errorZm: Number(Math.max(0.007, Math.abs(g.errorZm) * markBoost).toFixed(4)),
-        };
-      })
-    );
-    const solved = runAutoCameraCalibration(camera, rollingShutter);
-    setCamera(solved.camera);
-    setRollingShutter(solved.rollingShutter);
+    const res = reoptimizeBundleWithGcps(images, terrain, gcps, camera);
+    setImages(res.images);
+    setTerrain(res.terrain);
+    setGcps(res.gcps);
   };
 
   // Show Project Start Screen when no project is open yet
@@ -866,8 +939,12 @@ export default function App() {
                       <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                       Tie Points
                     </span>
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {completedSteps.step1 ? 'Step 1' : '—'}
+                    <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                      {completedSteps.step1
+                        ? terrain.tiePointCount >= 1000
+                          ? `${(terrain.tiePointCount / 1000).toFixed(1)}k`
+                          : terrain.tiePointCount
+                        : '—'}
                     </span>
                   </label>
 
@@ -901,8 +978,12 @@ export default function App() {
                       <Layers className="w-3.5 h-3.5 text-slate-300" />
                       Point Clouds
                     </span>
-                    <span className="font-mono text-[10px] text-slate-500">
-                      {completedSteps.step2 ? '42k' : 'Step 2'}
+                    <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                      {completedSteps.step2
+                        ? terrain.pointCloudCount >= 1000
+                          ? `${(terrain.pointCloudCount / 1000).toFixed(1)}k`
+                          : terrain.pointCloudCount
+                        : 'Step 2'}
                     </span>
                   </label>
 

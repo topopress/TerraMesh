@@ -5,12 +5,15 @@ import type {
   TerrainDataset,
 } from '../../types/photogrammetry';
 import { localToWGS84, projectWGS84ToCRS } from '../geospatial/crsDatabase';
-import { renderOrthomosaicCanvas } from '../geospatial/terrainEngine';
+import {
+  isCellCovered,
+  projectWorldToDroneImage,
+  renderOrthomosaicCanvas,
+} from '../geospatial/terrainEngine';
 
 /**
- * Computes a realistic survey coverage alpha mask (true = inside drone flight footprint,
- * false = outside nodata transparent region) so GeoTIFF orthomosaics retain crisp transparency
- * around the irregular aerial survey perimeter just like Pix4Dmapper.
+ * Evaluates whether a world (localX, localZ) coordinate lies inside the real reconstructed
+ * drone flight coverage area (using terrain.coverageMask or calibrated camera frustums).
  */
 export function isInsideSurveyFootprint(
   localX: number,
@@ -18,28 +21,24 @@ export function isInsideSurveyFootprint(
   terrain: TerrainDataset,
   images?: DroneImage[]
 ): boolean {
-  if (images && images.length >= 4) {
-    // Union of circular/elliptical nadir camera footprints (radius ~36m per 68m AGL shot)
+  if (terrain.coverageMask && terrain.coverageMask.length > 0 && terrain.hasReconstructedSurface) {
+    return isCellCovered(terrain, localX, localZ);
+  }
+
+  if (images && images.length > 0) {
     for (let i = 0; i < images.length; i++) {
-      const img = images[i];
-      const dx = (localX - img.localX) / 39;
-      const dz = (localZ - img.localZ) / 34;
-      if (dx * dx + dz * dz <= 1.0) return true;
+      if (projectWorldToDroneImage(localX, 0, localZ, images[i]) !== null) {
+        return true;
+      }
     }
     return false;
   }
 
-  // Fallback organic rounded-polygon survey boundary
-  const nx = localX / (terrain.widthM * 0.46);
-  const nz = localZ / (terrain.depthM * 0.46);
-  const angle = Math.atan2(nz, nx);
-  const organicRadius =
-    0.96 + 0.06 * Math.sin(angle * 3 + 0.4) + 0.04 * Math.cos(angle * 5 - 0.8);
-  return Math.hypot(nx, nz) <= organicRadius;
+  return false;
 }
 
 /**
- * Renders an orthomosaic canvas WITH true alpha transparency outside the drone coverage area
+ * Renders an orthomosaic canvas WITH true alpha transparency outside the real drone coverage area
  * (or filled with a clean solid background for JPEG export).
  */
 export function renderTransparentOrthomosaicCanvas(
@@ -74,13 +73,20 @@ export function renderTransparentOrthomosaicCanvas(
     }
   }
 
+  const hasTrueAlpha =
+    (mode === 'rgb' && Boolean(terrain.orthoRgba)) ||
+    Boolean(terrain.coverageMask && terrain.hasReconstructedSurface);
+
   for (let py = 0; py < height; py++) {
-    const localZ = -terrain.depthM / 2 + (py / (height - 1)) * terrain.depthM;
+    const localZ = -terrain.depthM / 2 + (py / Math.max(1, height - 1)) * terrain.depthM;
     for (let px = 0; px < width; px++) {
-      const localX = -terrain.widthM / 2 + (px / (width - 1)) * terrain.widthM;
-      const inside = isInsideSurveyFootprint(localX, localZ, terrain, options?.images);
+      const idx = (py * width + px) * 4;
+      const localX = -terrain.widthM / 2 + (px / Math.max(1, width - 1)) * terrain.widthM;
+      const inside = hasTrueAlpha
+        ? data[idx + 3] > 20
+        : isInsideSurveyFootprint(localX, localZ, terrain, options?.images);
+
       if (!inside) {
-        const idx = (py * width + px) * 4;
         if (transparentOutside) {
           data[idx] = 0;
           data[idx + 1] = 0;
@@ -92,6 +98,12 @@ export function renderTransparentOrthomosaicCanvas(
           data[idx + 2] = bgB;
           data[idx + 3] = 255;
         }
+      } else if (!transparentOutside && data[idx + 3] < 255) {
+        const a = data[idx + 3] / 255;
+        data[idx] = Math.round(data[idx] * a + bgR * (1 - a));
+        data[idx + 1] = Math.round(data[idx + 1] * a + bgG * (1 - a));
+        data[idx + 2] = Math.round(data[idx + 2] * a + bgB * (1 - a));
+        data[idx + 3] = 255;
       }
     }
   }

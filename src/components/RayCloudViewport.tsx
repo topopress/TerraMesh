@@ -71,7 +71,7 @@ const _targetPos = new THREE.Vector3();
 const _targetLook = new THREE.Vector3();
 
 function buildTerrainGeometry(terrain: TerrainDataset, shading: ShadingMode): THREE.BufferGeometry {
-  const { widthM, depthM, gridCols, gridRows, elevations, minElevM, maxElevM } = terrain;
+  const { widthM, depthM, gridCols, gridRows, elevations, coverageMask, minElevM, maxElevM } = terrain;
   const geom = new THREE.PlaneGeometry(widthM, depthM, gridCols - 1, gridRows - 1);
   geom.rotateX(-Math.PI / 2);
 
@@ -79,8 +79,8 @@ function buildTerrainGeometry(terrain: TerrainDataset, shading: ShadingMode): TH
   const count = posAttr.count;
   const colors = new Float32Array(count * 3);
   const elevSpan = Math.max(0.01, maxElevM - minElevM);
-  const dxStep = widthM / (gridCols - 1);
-  const dzStep = depthM / (gridRows - 1);
+  const dxStep = widthM / Math.max(1, gridCols - 1);
+  const dzStep = depthM / Math.max(1, gridRows - 1);
 
   for (let r = 0; r < gridRows; r++) {
     for (let c = 0; c < gridCols; c++) {
@@ -110,6 +110,21 @@ function buildTerrainGeometry(terrain: TerrainDataset, shading: ShadingMode): TH
         colors[idx * 3 + 2] = 1;
       }
     }
+  }
+
+  // Filter triangle index buffer to only covered cells so reconstructed mesh has an authentic flight perimeter
+  if (coverageMask && coverageMask.length === count && geom.index) {
+    const srcIdx = geom.index.array;
+    const kept: number[] = [];
+    for (let i = 0; i < srcIdx.length; i += 3) {
+      const a = srcIdx[i];
+      const b = srcIdx[i + 1];
+      const c = srcIdx[i + 2];
+      if (coverageMask[a] && coverageMask[b] && coverageMask[c]) {
+        kept.push(a, b, c);
+      }
+    }
+    geom.setIndex(kept);
   }
 
   geom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
@@ -158,6 +173,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     camera: THREE.PerspectiveCamera;
     renderer: THREE.WebGLRenderer;
     controls: OrbitControls;
+    keyLight: THREE.DirectionalLight;
+    gridHelper: THREE.GridHelper;
     terrainMesh: THREE.Mesh;
     tiePointsObj: THREE.Points;
     pointCloudObj: THREE.Points;
@@ -168,6 +185,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     draftGroup: THREE.Group;
     hoverMarker: THREE.Mesh;
     orthoTexture: THREE.CanvasTexture;
+    lastFramedSpan: number;
     requestRender: () => void;
     flyTo: (pos: [number, number, number], target: [number, number, number]) => void;
   } | null>(null);
@@ -189,13 +207,14 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
     const width = Math.max(300, container.clientWidth);
     const height = Math.max(300, container.clientHeight);
+    const initSpan = Math.max(80, terrain.widthM, terrain.depthM);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0d1117');
-    scene.fog = new THREE.FogExp2('#0d1117', 0.0017);
+    scene.fog = new THREE.FogExp2('#0d1117', 0.0008);
 
-    const camera = new THREE.PerspectiveCamera(46, width / height, 0.5, 2200);
-    camera.position.set(115, 96, 120);
+    const camera = new THREE.PerspectiveCamera(46, width / height, 0.5, Math.max(2500, initSpan * 12));
+    camera.position.set(initSpan * 0.65, initSpan * 0.58, initSpan * 0.68);
 
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -228,20 +247,21 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     scene.environment = envTex;
     pmremGenerator.dispose();
 
-    const hemiLight = new THREE.HemisphereLight('#b9d6ff', '#2a2620', 0.72);
+    const hemiLight = new THREE.HemisphereLight('#b9d6ff', '#2a2620', 0.75);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight('#fff4e2', 1.65);
-    keyLight.position.set(-110, 155, -80);
+    const keyLight = new THREE.DirectionalLight('#fff4e2', 1.55);
+    keyLight.position.set(-initSpan * 0.6, initSpan * 0.9, -initSpan * 0.5);
     if (!isSoftwareGl) {
       keyLight.castShadow = true;
       keyLight.shadow.mapSize.set(2048, 2048);
-      keyLight.shadow.camera.left = -120;
-      keyLight.shadow.camera.right = 120;
-      keyLight.shadow.camera.top = 120;
-      keyLight.shadow.camera.bottom = -120;
-      keyLight.shadow.camera.near = 20;
-      keyLight.shadow.camera.far = 420;
+      const halfBound = Math.max(120, initSpan * 0.7);
+      keyLight.shadow.camera.left = -halfBound;
+      keyLight.shadow.camera.right = halfBound;
+      keyLight.shadow.camera.top = halfBound;
+      keyLight.shadow.camera.bottom = -halfBound;
+      keyLight.shadow.camera.near = 10;
+      keyLight.shadow.camera.far = Math.max(500, initSpan * 3.5);
       keyLight.shadow.bias = -0.0005;
       keyLight.shadow.normalBias = 0.03;
     }
@@ -251,12 +271,12 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     rimLight.position.set(130, 65, 110);
     scene.add(rimLight);
 
-    const gridHelper = new THREE.GridHelper(280, 28, '#283548', '#17202c');
-    gridHelper.position.y = -11.5;
+    const gridHelper = new THREE.GridHelper(Math.max(160, initSpan * 1.4), 28, '#283548', '#17202c');
+    gridHelper.position.y = -0.5;
     scene.add(gridHelper);
 
     // 3D Textured Mesh (Step 2)
-    const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', 1024, 854);
+    const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', 1024, 1024);
     const orthoTexture = new THREE.CanvasTexture(orthoCanvas);
     orthoTexture.colorSpace = THREE.SRGBColorSpace;
     orthoTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
@@ -267,6 +287,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       roughness: 0.9,
       metalness: 0.04,
       vertexColors: false,
+      alphaTest: 0.1,
       side: THREE.DoubleSide,
     });
     const terrainMesh = new THREE.Mesh(terrainGeom, terrainMat);
@@ -275,49 +296,30 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     terrainMesh.layers.enable(1);
     scene.add(terrainMesh);
 
-    // Step 1: Sparse Automatic Tie Points Cloud (~3,500 crisp keypoints)
-    const sparseStride = Math.max(1, Math.floor(terrain.pointCloudCount / 3600));
-    const sparseCount = Math.floor(terrain.pointCloudCount / sparseStride);
-    const sparsePos = new Float32Array(sparseCount * 3);
-    const sparseCol = new Float32Array(sparseCount * 3);
-    for (let i = 0; i < sparseCount; i++) {
-      const src = i * sparseStride;
-      sparsePos[i * 3] = terrain.pointPositions[src * 3];
-      sparsePos[i * 3 + 1] = terrain.pointPositions[src * 3 + 1] + 0.12;
-      sparsePos[i * 3 + 2] = terrain.pointPositions[src * 3 + 2];
-      // Crisp surveying amber/slate tie-point colors
-      sparseCol[i * 3] = Math.min(1, terrain.pointColors[src * 3] / 255 * 0.5 + 0.45);
-      sparseCol[i * 3 + 1] = Math.min(1, terrain.pointColors[src * 3 + 1] / 255 * 0.5 + 0.42);
-      sparseCol[i * 3 + 2] = Math.min(1, terrain.pointColors[src * 3 + 2] / 255 * 0.5 + 0.35);
-    }
+    // Step 1: Real Sparse SfM 3D Automatic Tie Points Cloud (updated dynamically from terrain.tiePointPositions)
     const tieGeom = new THREE.BufferGeometry();
-    tieGeom.setAttribute('position', new THREE.BufferAttribute(sparsePos, 3));
-    tieGeom.setAttribute('color', new THREE.BufferAttribute(sparseCol, 3));
-    tieGeom.computeBoundingSphere();
+    tieGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    tieGeom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
     const tieMat = new THREE.PointsMaterial({
-      size: 1.4,
+      size: 1.8,
       sizeAttenuation: true,
       vertexColors: true,
     });
     const tiePointsObj = new THREE.Points(tieGeom, tieMat);
+    tiePointsObj.frustumCulled = false;
     scene.add(tiePointsObj);
 
-    // Step 2: Dense Point Cloud (42,000+ RGB points)
+    // Step 2: Real Dense MVS Point Cloud
     const pcGeom = new THREE.BufferGeometry();
-    pcGeom.setAttribute('position', new THREE.BufferAttribute(terrain.pointPositions, 3));
-    const pcNormColors = new Float32Array(terrain.pointColors.length);
-    for (let i = 0; i < terrain.pointColors.length; i++) {
-      pcNormColors[i] = terrain.pointColors[i] / 255;
-    }
-    pcGeom.setAttribute('color', new THREE.BufferAttribute(pcNormColors, 3));
-    pcGeom.computeBoundingSphere();
-
+    pcGeom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(0), 3));
+    pcGeom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(0), 3));
     const pcMat = new THREE.PointsMaterial({
-      size: 0.9,
+      size: 1.05,
       sizeAttenuation: true,
       vertexColors: true,
     });
     const pointCloudObj = new THREE.Points(pcGeom, pcMat);
+    pointCloudObj.frustumCulled = false;
     scene.add(pointCloudObj);
 
     const camerasGroup = new THREE.Group();
@@ -337,10 +339,10 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.07;
-    controls.maxPolarAngle = Math.PI * 0.49;
-    controls.minDistance = 12;
-    controls.maxDistance = 420;
-    controls.target.set(0, 4, 0);
+    controls.maxPolarAngle = Math.PI * 0.495;
+    controls.minDistance = 4;
+    controls.maxDistance = Math.max(600, initSpan * 4.5);
+    controls.target.set(0, 2, 0);
     controls.update();
 
     let frameId = 0;
@@ -505,6 +507,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       camera,
       renderer,
       controls,
+      keyLight,
+      gridHelper,
       terrainMesh,
       tiePointsObj,
       pointCloudObj,
@@ -515,6 +519,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       draftGroup,
       hoverMarker,
       orthoTexture,
+      lastFramedSpan: initSpan,
       requestRender,
       flyTo,
     };
@@ -545,18 +550,46 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Update terrain geometry, shading, and point clouds when terrain/shading changes
+  // Update terrain geometry, shading, real Step 1 tie points, real Step 2 dense point cloud, and scene framing
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
 
+    const span = Math.max(60, terrain.widthM, terrain.depthM);
+
+    // Update grid & shadow bounds to match real survey footprint
+    const gridScale = Math.max(0.5, (span * 1.45) / 160);
+    refs.gridHelper.scale.set(gridScale, 1, gridScale);
+    refs.gridHelper.position.y = Math.min(-0.5, terrain.minElevM - 2.0);
+    refs.controls.maxDistance = Math.max(600, span * 4.5);
+    refs.camera.far = Math.max(2500, span * 12);
+    refs.camera.updateProjectionMatrix();
+    if (refs.keyLight.castShadow) {
+      const halfBound = Math.max(120, span * 0.72);
+      refs.keyLight.shadow.camera.left = -halfBound;
+      refs.keyLight.shadow.camera.right = halfBound;
+      refs.keyLight.shadow.camera.top = halfBound;
+      refs.keyLight.shadow.camera.bottom = -halfBound;
+      refs.keyLight.shadow.camera.far = Math.max(500, span * 3.5);
+      refs.keyLight.shadow.camera.updateProjectionMatrix();
+    }
+
+    // Re-frame camera cleanly if survey footprint size changed substantially (e.g. after Step 1 computes real extent)
+    if (Math.abs(span - refs.lastFramedSpan) / Math.max(1, refs.lastFramedSpan) > 0.35) {
+      refs.lastFramedSpan = span;
+      refs.flyTo([span * 0.65, span * 0.58, span * 0.68], [0, (terrain.minElevM + terrain.maxElevM) * 0.5, 0]);
+    }
+
+    // Update 3D Textured Mesh
     const newGeom = buildTerrainGeometry(terrain, shadingMode);
     refs.terrainMesh.geometry.dispose();
     refs.terrainMesh.geometry = newGeom;
 
     const mat = refs.terrainMesh.material as THREE.MeshStandardMaterial;
     if (shadingMode === 'rgb') {
-      const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', 1024, 854);
+      const texW = Math.min(1440, Math.max(512, terrain.orthoWidth ?? 1024));
+      const texH = Math.min(1440, Math.max(512, terrain.orthoHeight ?? Math.round((texW * terrain.depthM) / Math.max(1, terrain.widthM))));
+      const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', texW, texH);
       const nextTex = new THREE.CanvasTexture(orthoCanvas);
       nextTex.colorSpace = THREE.SRGBColorSpace;
       nextTex.anisotropy = refs.renderer.capabilities.getMaxAnisotropy();
@@ -564,20 +597,36 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       refs.orthoTexture = nextTex;
       mat.map = nextTex;
       mat.vertexColors = false;
+      mat.alphaTest = 0.1;
     } else {
       mat.map = null;
       mat.vertexColors = true;
+      mat.alphaTest = 0;
     }
     mat.needsUpdate = true;
 
+    // Update Step 1: Real SfM 3D Automatic Tie Points
+    const tieGeom = refs.tiePointsObj.geometry;
+    tieGeom.setAttribute('position', new THREE.BufferAttribute(terrain.tiePointPositions, 3));
+    const tieNormCols = new Float32Array(terrain.tiePointCount * 3);
+    for (let i = 0; i < terrain.tiePointCount; i++) {
+      tieNormCols[i * 3] = Math.min(1, terrain.tiePointColors[i * 3] / 255 * 0.72 + 0.28);
+      tieNormCols[i * 3 + 1] = Math.min(1, terrain.tiePointColors[i * 3 + 1] / 255 * 0.72 + 0.25);
+      tieNormCols[i * 3 + 2] = Math.min(1, terrain.tiePointColors[i * 3 + 2] / 255 * 0.72 + 0.16);
+    }
+    tieGeom.setAttribute('color', new THREE.BufferAttribute(tieNormCols, 3));
+    tieGeom.computeBoundingSphere();
+    (refs.tiePointsObj.material as THREE.PointsMaterial).size = Math.max(0.8, Math.min(3.5, span * 0.01));
+
+    // Update Step 2: Real Dense MVS Point Cloud
     const pcGeom = refs.pointCloudObj.geometry;
     pcGeom.setAttribute('position', new THREE.BufferAttribute(terrain.pointPositions, 3));
     const pcColors = new Float32Array(terrain.pointColors.length);
-    const span = Math.max(0.01, terrain.maxElevM - terrain.minElevM);
+    const elevSpan = Math.max(0.01, terrain.maxElevM - terrain.minElevM);
     for (let i = 0; i < terrain.pointCloudCount; i++) {
       if (shadingMode === 'elevation') {
         const y = terrain.pointPositions[i * 3 + 1];
-        const [r, g, b] = hypsometricColor(Math.max(0, Math.min(1, (y - terrain.minElevM) / span)));
+        const [r, g, b] = hypsometricColor(Math.max(0, Math.min(1, (y - terrain.minElevM) / elevSpan)));
         pcColors[i * 3] = r / 255;
         pcColors[i * 3 + 1] = g / 255;
         pcColors[i * 3 + 2] = b / 255;
@@ -589,6 +638,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     }
     pcGeom.setAttribute('color', new THREE.BufferAttribute(pcColors, 3));
     pcGeom.computeBoundingSphere();
+    (refs.pointCloudObj.material as THREE.PointsMaterial).size = Math.max(0.45, Math.min(2.2, span * 0.0055));
 
     refs.requestRender();
   }, [terrain, shadingMode]);
@@ -598,14 +648,14 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const refs = sceneRefs.current;
     if (!refs) return;
     refs.camerasGroup.visible = layers.cameras;
-    refs.tiePointsObj.visible = completedSteps.step1 && layers.tiePoints;
+    refs.tiePointsObj.visible = completedSteps.step1 && layers.tiePoints && terrain.tiePointCount > 0;
     refs.gcpsGroup.visible = layers.gcps;
-    refs.pointCloudObj.visible = completedSteps.step2 && layers.denseCloud;
-    refs.terrainMesh.visible = completedSteps.step2 && layers.mesh;
+    refs.pointCloudObj.visible = completedSteps.step2 && layers.denseCloud && terrain.pointCloudCount > 0;
+    refs.terrainMesh.visible = completedSteps.step2 && layers.mesh && Boolean(terrain.hasReconstructedSurface);
     refs.contoursGroup.visible = completedSteps.step3 && layers.contours;
     refs.measurementsGroup.visible = completedSteps.step2;
     refs.requestRender();
-  }, [layers, completedSteps]);
+  }, [layers, completedSteps, terrain.tiePointCount, terrain.pointCloudCount, terrain.hasReconstructedSurface]);
 
   // Cameras & Flight Path
   useEffect(() => {
@@ -618,6 +668,9 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       refs.requestRender();
       return;
     }
+
+    const span = Math.max(60, terrain.widthM, terrain.depthM);
+    const camScale = Math.max(0.6, Math.min(3.2, span / 160));
 
     const pathPts = images.map((img) => new THREE.Vector3(img.localX, img.localY, img.localZ));
     const pathGeom = new THREE.BufferGeometry().setFromPoints(pathPts);
@@ -632,19 +685,19 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       )
     );
 
-    const bodyGeom = new THREE.BoxGeometry(2.4, 0.9, 1.8);
+    const bodyGeom = new THREE.BoxGeometry(2.4 * camScale, 0.9 * camScale, 1.8 * camScale);
     const bodyMat = new THREE.MeshStandardMaterial({
       color: completedSteps.step1 ? '#38bdf8' : '#cbd5e1',
       roughness: 0.35,
       metalness: 0.65,
     });
-    const lensGeom = new THREE.CylinderGeometry(0.45, 0.55, 0.7, 12);
+    const lensGeom = new THREE.CylinderGeometry(0.45 * camScale, 0.55 * camScale, 0.7 * camScale, 12);
     const lensMat = new THREE.MeshStandardMaterial({
       color: '#1e293b',
       roughness: 0.2,
       metalness: 0.85,
     });
-    const frustumEdges = new THREE.EdgesGeometry(new THREE.ConeGeometry(4.2, 5.5, 4));
+    const frustumEdges = new THREE.EdgesGeometry(new THREE.ConeGeometry(4.2 * camScale, 5.5 * camScale, 4));
     const frustumMat = new THREE.LineBasicMaterial({
       color: completedSteps.step1 ? '#38bdf8' : '#f59e0b',
       transparent: true,
@@ -654,24 +707,24 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     for (const img of images) {
       const rig = new THREE.Group();
       rig.position.set(img.localX, img.localY, img.localZ);
-      rig.rotation.y = (img.kappaDeg * Math.PI) / 180;
+      rig.rotation.y = (-img.kappaDeg * Math.PI) / 180;
 
       const body = new THREE.Mesh(bodyGeom, bodyMat);
       const lens = new THREE.Mesh(lensGeom, lensMat);
-      lens.position.y = -0.7;
+      lens.position.y = -0.7 * camScale;
 
       rig.add(body, lens);
-      if (completedSteps.step1) {
+      if (completedSteps.step1 && img.calibrated) {
         const pyramid = new THREE.LineSegments(frustumEdges, frustumMat);
         pyramid.rotation.y = Math.PI / 4;
-        pyramid.position.y = -3.4;
+        pyramid.position.y = -3.4 * camScale;
         rig.add(pyramid);
       }
       grp.add(rig);
     }
 
     refs.requestRender();
-  }, [images, completedSteps.step1]);
+  }, [images, completedSteps.step1, terrain.widthM, terrain.depthM]);
 
   // GCPs & RayCloud Observation Rays
   useEffect(() => {
@@ -1324,14 +1377,22 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
             <div className="flex items-center gap-1">
               <button
-                onClick={() => sceneRefs.current?.flyTo([115, 96, 120], [0, 4, 0])}
+                onClick={() => {
+                  const s = Math.max(80, terrain.widthM, terrain.depthM);
+                  const cy = (terrain.minElevM + terrain.maxElevM) * 0.5;
+                  sceneRefs.current?.flyTo([s * 0.65, cy + s * 0.58, s * 0.68], [0, cy, 0]);
+                }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0"
               >
                 <Compass className="w-3.5 h-3.5" />
                 3D
               </button>
               <button
-                onClick={() => sceneRefs.current?.flyTo([0, 195, 0.5], [0, 0, 0])}
+                onClick={() => {
+                  const s = Math.max(80, terrain.widthM, terrain.depthM);
+                  const cy = (terrain.minElevM + terrain.maxElevM) * 0.5;
+                  sceneRefs.current?.flyTo([0, cy + s * 1.15, 0.5], [0, cy, 0]);
+                }}
                 className="px-2 py-1 rounded text-xs text-slate-300 hover:text-white whitespace-nowrap shrink-0"
               >
                 Top

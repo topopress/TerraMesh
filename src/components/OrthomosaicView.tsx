@@ -61,15 +61,17 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
   const [cursorLocal, setCursorLocal] = useState<{ x: number; z: number } | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
-  const baseRaster = useMemo(
-    () =>
-      renderTransparentOrthomosaicCanvas(terrain, layerMode, 1120, 934, {
-        transparentOutside: transparentMask,
-        opaqueBackgroundHex: '#0a0e14',
-        images,
-      }),
-    [terrain, layerMode, transparentMask, images]
-  );
+  const baseRaster = useMemo(() => {
+    const rw = terrain.orthoWidth ?? 1120;
+    const rh =
+      terrain.orthoHeight ??
+      Math.max(256, Math.min(1440, Math.round((rw * terrain.depthM) / Math.max(1, terrain.widthM))));
+    return renderTransparentOrthomosaicCanvas(terrain, layerMode, rw, rh, {
+      transparentOutside: transparentMask,
+      opaqueBackgroundHex: '#0a0e14',
+      images,
+    });
+  }, [terrain, layerMode, transparentMask, images]);
 
   useEffect(() => {
     if (!step3Complete) return;

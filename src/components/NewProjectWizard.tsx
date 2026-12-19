@@ -22,9 +22,9 @@ import {
   CRS_CATALOG,
   DEFAULT_CRS,
   validateProj4String,
-  wgs84ToLocal,
 } from '../lib/geospatial/crsDatabase';
 import { parseJpegExif } from '../lib/geospatial/exifParser';
+import { computeFlightLocalLayout } from '../lib/photogrammetry/sfmEngine';
 
 export interface NewProjectWizardResult {
   name: string;
@@ -191,51 +191,36 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         rawItems.push({ file, exif, previewUrl, dims });
       }
 
-      const gpsItems = rawItems.filter((r) => r.exif.lat !== undefined && r.exif.lon !== undefined);
-      const originLat =
-        gpsItems.length > 0
-          ? gpsItems.reduce((s, r) => s + (r.exif.lat || 0), 0) / gpsItems.length
-          : 40.015;
-      const originLon =
-        gpsItems.length > 0
-          ? gpsItems.reduce((s, r) => s + (r.exif.lon || 0), 0) / gpsItems.length
-          : -105.2705;
+      const layout = computeFlightLocalLayout(
+        rawItems.map((r) => ({
+          lat: r.exif.lat,
+          lon: r.exif.lon,
+          altitudeM: r.exif.altitudeM,
+          relativeAltitudeM: r.exif.relativeAltitudeM,
+          gimbalYawDeg: r.exif.gimbalYawDeg,
+          flightYawDeg: r.exif.flightYawDeg,
+        }))
+      );
 
       rawItems.forEach((item, i) => {
-        const cols = Math.max(1, Math.min(6, Math.ceil(Math.sqrt(rawItems.length))));
-        const rows = Math.max(1, Math.ceil(rawItems.length / cols));
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        const gridX = cols === 1 ? 0 : -60 + (col / (cols - 1)) * 120;
-        const gridZ = rows === 1 ? 0 : -45 + (row / (rows - 1)) * 90;
-
-        const hasGps = item.exif.lat !== undefined && item.exif.lon !== undefined;
-        const local = hasGps
-          ? wgs84ToLocal(
-              item.exif.lat!,
-              item.exif.lon!,
-              item.exif.altitudeM ?? 1708,
-              originLat,
-              originLon,
-              1640
-            )
-          : { localX: gridX, localY: 68, localZ: gridZ };
-
+        const pos = layout.positions[i];
         parsed.push({
           id: `wiz_img_${Date.now()}_${i}`,
           filename: item.file.name,
           width: item.dims.w,
           height: item.dims.h,
-          lat: item.exif.lat ?? originLat + -gridZ / 111132,
-          lon: item.exif.lon ?? originLon + gridX / 85300,
-          altitudeM: item.exif.altitudeM ?? 1708,
-          localX: Math.max(-80, Math.min(80, local.localX || gridX)),
-          localY: Math.max(25, Math.min(130, local.localY || 68)),
-          localZ: Math.max(-68, Math.min(68, local.localZ || gridZ)),
-          omegaDeg: 0.3,
-          phiDeg: -0.2,
-          kappaDeg: row % 2 === 1 ? 180 : 0,
+          lat: pos.lat,
+          lon: pos.lon,
+          altitudeM: pos.altitudeM,
+          relativeAltitudeM: item.exif.relativeAltitudeM,
+          localX: pos.localX,
+          localY: pos.localY,
+          localZ: pos.localZ,
+          omegaDeg: item.exif.gimbalPitchDeg !== undefined ? item.exif.gimbalPitchDeg + 90 : 0,
+          phiDeg: item.exif.gimbalRollDeg ?? 0,
+          kappaDeg: pos.kappaDeg,
           focalLengthMm: item.exif.focalLengthMm ?? 12.29,
+          focalLength35mm: item.exif.focalLength35mm,
           cameraModel:
             [item.exif.make, item.exif.model].filter(Boolean).join(' ') ||
             'DJI Mavic 3 Enterprise (M3E)',
@@ -243,7 +228,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
           calibrated: false,
           previewUrl: item.previewUrl,
           isUserUpload: true,
-          keypointsCount: 19500 + ((i * 1423) % 7500),
+          keypointsCount: 0,
         });
       });
 

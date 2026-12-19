@@ -1,5 +1,5 @@
 import type { ContourLine, ContourSettings, TerrainDataset } from '../../types/photogrammetry';
-import { sampleTerrainElevation } from './terrainEngine';
+import { isCellCovered, sampleTerrainElevation } from './terrainEngine';
 
 interface Segment {
   x1: number;
@@ -10,13 +10,17 @@ interface Segment {
 
 /**
  * Extracts real iso-elevation contour polylines using Marching Squares at the user's
- * specified contour interval (intervalM) and grid resolution (resolutionM), then
- * chains adjacent segments into continuous polylines and applies Chaikin/Laplacian smoothing.
+ * specified contour interval (intervalM) and grid resolution (resolutionM), restricted
+ * to cells covered by reconstructed photogrammetry imagery.
  */
 export function generateContours(
   terrain: TerrainDataset,
   settings: ContourSettings
 ): ContourLine[] {
+  if (!terrain.hasReconstructedSurface) {
+    return [];
+  }
+
   const interval = Math.max(0.1, settings.intervalM);
   const resolution = Math.max(0.5, Math.min(20, settings.resolutionM));
   const majorEvery = Math.max(1, Math.round(settings.majorIndexEvery));
@@ -24,8 +28,8 @@ export function generateContours(
   const cols = Math.max(8, Math.min(260, Math.round(terrain.widthM / resolution) + 1));
   const rows = Math.max(8, Math.min(260, Math.round(terrain.depthM / resolution) + 1));
 
-  // Resample terrain grid at the user's exact contour resolution
   const grid = new Float32Array(cols * rows);
+  const valid = new Uint8Array(cols * rows);
   const xs = new Float32Array(cols);
   const zs = new Float32Array(rows);
 
@@ -40,11 +44,21 @@ export function generateContours(
   let maxAbs = -Infinity;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
+      const idx = r * cols + c;
+      if (!isCellCovered(terrain, xs[c], zs[r])) {
+        valid[idx] = 0;
+        continue;
+      }
+      valid[idx] = 1;
       const h = terrain.baseElevationM + sampleTerrainElevation(terrain, xs[c], zs[r]);
-      grid[r * cols + c] = h;
+      grid[idx] = h;
       if (h < minAbs) minAbs = h;
       if (h > maxAbs) maxAbs = h;
     }
+  }
+
+  if (!Number.isFinite(minAbs) || !Number.isFinite(maxAbs) || maxAbs - minAbs < interval * 0.5) {
+    return [];
   }
 
   const startLevel = Math.ceil(minAbs / interval) * interval;
@@ -61,13 +75,19 @@ export function generateContours(
       const z0 = zs[r];
       const z1 = zs[r + 1];
       for (let c = 0; c < cols - 1; c++) {
+        const i0 = r * cols + c;
+        const i1 = r * cols + (c + 1);
+        const i2 = (r + 1) * cols + (c + 1);
+        const i3 = (r + 1) * cols + c;
+        if (!valid[i0] || !valid[i1] || !valid[i2] || !valid[i3]) continue;
+
         const x0 = xs[c];
         const x1 = xs[c + 1];
 
-        const v0 = grid[r * cols + c]; // TL
-        const v1 = grid[r * cols + (c + 1)]; // TR
-        const v2 = grid[(r + 1) * cols + (c + 1)]; // BR
-        const v3 = grid[(r + 1) * cols + c]; // BL
+        const v0 = grid[i0]; // TL
+        const v1 = grid[i1]; // TR
+        const v2 = grid[i2]; // BR
+        const v3 = grid[i3]; // BL
 
         let mask = 0;
         if (v0 >= levelRounded) mask |= 8;

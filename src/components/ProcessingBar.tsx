@@ -65,8 +65,8 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
 
   return (
     <footer className="shrink-0 border-t border-white/10 bg-[#11161f] px-4 py-2.5">
-      {/* Live Progress Strip (shown only while processing) */}
-      {isProcessing && (
+      {/* Live Progress Strip (or completed/info status message) */}
+      {isProcessing ? (
         <div className="mb-2.5 space-y-1">
           <div className="flex items-center justify-between text-[11px] font-mono">
             <span className="text-amber-300 truncate">{statusDetail}</span>
@@ -79,7 +79,9 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
             />
           </div>
         </div>
-      )}
+      ) : statusDetail ? (
+        <div className="mb-2 text-[11px] font-mono text-teal-300 truncate">{statusDetail}</div>
+      ) : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         {/* 3 Step Checkboxes (Pix4Dmapper Processing Bar) */}

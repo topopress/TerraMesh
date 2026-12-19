@@ -85,10 +85,13 @@ export interface DroneImage {
   phiDeg: number;
   kappaDeg: number;
   focalLengthMm: number;
+  focalLength35mm?: number;
+  sensorWidthMm?: number;
+  relativeAltitudeM?: number;
   cameraModel: string;
   timestamp: string;
   calibrated: boolean;
-  previewUrl?: string; // Data URL for uploaded real drone image or procedural preview
+  previewUrl?: string; // Data URL for uploaded real drone image
   isUserUpload?: boolean;
   keypointsCount: number;
 }
@@ -185,12 +188,25 @@ export interface TerrainDataset {
   gridRows: number;
   elevations: Float32Array; // length gridCols * gridRows, meters relative to 0 (absolute = baseElevationM + val)
   rgbColors: Uint8Array; // length gridCols * gridRows * 3
+  coverageMask?: Uint8Array; // length gridCols * gridRows (1 = covered by real imagery/points, 0 = outside coverage)
+  hasReconstructedSurface?: boolean;
   minElevM: number;
   maxElevM: number;
+  // Step 1: Sparse SfM 3D Automatic Tie Points
+  tiePointCount: number;
+  tiePointPositions: Float32Array; // length tiePointCount * 3 (localX, localY, localZ)
+  tiePointColors: Uint8Array; // length tiePointCount * 3
+  matchedPairsCount?: number;
+  meanReprojErrorPx?: number;
+  // Step 2: Dense MVS Classified Point Cloud
   pointCloudCount: number;
   pointPositions: Float32Array; // length pointCloudCount * 3 (localX, localY, localZ)
   pointColors: Uint8Array; // length pointCloudCount * 3
-  pointClassifications: Uint8Array; // ASPRS LAS class (2=Ground, 3=LowVeg, 5=HighVeg, 6=Building/Stockpile)
+  pointClassifications: Uint8Array; // ASPRS LAS class (2=Ground, 3=LowVeg, 5=HighVeg, 6=Building/Structure)
+  // Step 3: High-resolution True Orthorectified Mosaic (RGBA with alpha=0 outside real coverage)
+  orthoRgba?: Uint8ClampedArray;
+  orthoWidth?: number;
+  orthoHeight?: number;
   gsdCmPx: number;
   processedAt: string;
 }
