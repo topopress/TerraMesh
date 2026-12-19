@@ -24,7 +24,7 @@ jobs:
           node-version: 22
 
       - name: Install application dependencies
-        run: npm install --no-audit --no-fund
+        run: npm install --legacy-peer-deps --no-audit --no-fund
 
       - name: Build production web bundle for Electron
         env:
@@ -32,7 +32,7 @@ jobs:
         run: npm run build
 
       - name: Install Electron & electron-builder for Windows packaging
-        run: npm install --save-dev --no-audit --no-fund electron@33 electron-builder@25
+        run: npm install --save-dev --legacy-peer-deps --no-audit --no-fund electron@33 electron-builder@25
 
       - name: Package Windows NSIS Setup & Portable EXE
         env:
