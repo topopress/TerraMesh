@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TerraMesh</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        user-select: none;
+      }
+
+      html,
+      body {
+        width: 520px;
+        height: 380px;
+        overflow: hidden;
+        background: #0d1117;
+        font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .splash-shell {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        background: #0d1117;
+      }
+
+      .brand-stage {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px 28px 14px;
+        background: radial-gradient(circle at 50% 38%, #ffffff 0%, #f1f5f9 100%);
+        position: relative;
+      }
+
+      .brand-stage::after {
+        content: '';
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 3px;
+        background: linear-gradient(90deg, #1e3a8a 0%, #0284c7 45%, #14b8a6 100%);
+      }
+
+      .logo-img {
+        width: 248px;
+        height: 248px;
+        object-fit: contain;
+        display: block;
+      }
+
+      .loader-footer {
+        height: 102px;
+        padding: 16px 24px 14px;
+        background: #0d1117;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+      }
+
+      .status-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .status-text {
+        font-size: 12px;
+        color: #cbd5e1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .status-pct {
+        font-family: 'Consolas', 'Cascadia Mono', monospace;
+        font-size: 12px;
+        font-weight: 600;
+        color: #2dd4bf;
+        font-variant-numeric: tabular-nums;
+        flex-shrink: 0;
+      }
+
+      .bar-track {
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        background: #1c2432;
+        overflow: hidden;
+      }
+
+      .bar-fill {
+        height: 100%;
+        width: 12%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #2563eb 0%, #0d9488 65%, #2dd4bf 100%);
+        transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .meta-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 10.5px;
+        color: #64748b;
+        letter-spacing: 0.01em;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="splash-shell">
+      <div class="brand-stage">
+        <img
+          class="logo-img"
+          src="../dist/assets/aistudio/terra_mesh_logo_f7d3d4f5.png"
+          alt="TerraMesh Drone Photogrammetry"
+        />
+      </div>
+      <div class="loader-footer">
+        <div class="status-row">
+          <span id="status-label" class="status-text">Starting TerraMesh runtime...</span>
+          <span id="status-pct" class="status-pct">12%</span>
+        </div>
+        <div class="bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="12">
+          <div id="bar-fill" class="bar-fill"></div>
+        </div>
+        <div class="meta-row">
+          <span>TerraMesh v1.0.0 · Windows x64</span>
+          <span>GPU Accelerated</span>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const statusLabel = document.getElementById('status-label');
+      const statusPct = document.getElementById('status-pct');
+      const barFill = document.getElementById('bar-fill');
+      const barTrack = document.querySelector('.bar-track');
+
+      if (window.terraSplash && typeof window.terraSplash.onProgress === 'function') {
+        window.terraSplash.onProgress((payload) => {
+          if (!payload) return;
+          const pct = Math.max(0, Math.min(100, Math.round(Number(payload.percent) || 0)));
+          if (payload.message && statusLabel) statusLabel.textContent = payload.message;
+          if (statusPct) statusPct.textContent = pct + '%';
+          if (barFill) barFill.style.width = pct + '%';
+          if (barTrack) barTrack.setAttribute('aria-valuenow', String(pct));
+        });
+      }
+    </script>
+  </body>
+</html>

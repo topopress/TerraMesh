@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  Database,
   Folder,
   Globe,
   ImagePlus,
@@ -26,7 +25,6 @@ import {
   wgs84ToLocal,
 } from '../lib/geospatial/crsDatabase';
 import { parseJpegExif } from '../lib/geospatial/exifParser';
-import { buildDefaultDroneImages, buildTerrainDataset } from '../lib/geospatial/terrainEngine';
 
 export interface NewProjectWizardResult {
   name: string;
@@ -141,12 +139,6 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
       );
       if (match) setSelectedCRS(match);
     }
-  };
-
-  const handleLoadSampleImages = () => {
-    const sampleTerrain = buildTerrainDataset();
-    const sampleImgs = buildDefaultDroneImages(sampleTerrain);
-    setImages(sampleImgs);
   };
 
   const handleFileSelect = async (fileList: FileList | null) => {
@@ -265,12 +257,11 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
   };
 
   const handleComplete = () => {
-    const finalImages =
-      images.length > 0 ? images : buildDefaultDroneImages(buildTerrainDataset());
+    if (images.length === 0) return;
     onFinish({
       name: projectName.trim() || 'Untitled Survey',
       locationPath: fullPath,
-      images: finalImages,
+      images,
       crs: selectedCRS,
       unitSystem,
       template,
@@ -391,7 +382,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                     Select Drone Images for Processing
                   </h3>
                   <p className="text-xs text-slate-400">
-                    Add geotagged drone JPEGs/PNGs to read EXIF GPS &amp; focal length, or load the sample quarry flight dataset.
+                    Add geotagged drone JPEGs or PNGs to extract EXIF GPS coordinates, altitude, and camera optics.
                   </p>
                 </div>
 
@@ -416,14 +407,6 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                     <ImagePlus className="w-3.5 h-3.5" />
                     {parsingImages ? 'Reading EXIF...' : 'Add Images...'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={handleLoadSampleImages}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a384c] text-slate-100 text-xs font-medium whitespace-nowrap transition-colors"
-                  >
-                    <Database className="w-3.5 h-3.5 text-teal-400" />
-                    Load Sample Quarry Set (24)
-                  </button>
                 </div>
               </div>
 
@@ -437,7 +420,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                     No images selected yet
                   </p>
                   <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Click to browse for drone photos (.jpg / .png) with EXIF GPS tags, or click &quot;Load Sample Quarry Set (24)&quot; above to test the full 3-step pipeline immediately.
+                    Click here or choose &quot;Add Images...&quot; above to select drone photos (.jpg / .png) for this project.
                   </p>
                 </div>
               ) : (
@@ -755,8 +738,10 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         <div className="px-6 py-4 border-t border-white/8 bg-[#11161f] flex items-center justify-between">
           <div className="text-xs font-mono text-slate-400 tabular-nums">
             {images.length > 0
-              ? `${images.length} images · ${selectedCRS.epsg}`
-              : 'Sample 24-image dataset available in Step 2'}
+              ? `${images.length} ${images.length === 1 ? 'image' : 'images'} · ${selectedCRS.epsg}`
+              : step === 2
+                ? 'Select at least 1 drone image to continue'
+                : selectedCRS.epsg}
           </div>
 
           <div className="flex items-center gap-2.5">
@@ -783,7 +768,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
               <button
                 type="button"
                 onClick={handleNext}
-                disabled={step === 1 && !projectName.trim()}
+                disabled={(step === 1 && !projectName.trim()) || (step === 2 && images.length === 0)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-semibold transition-colors"
               >
                 Next
@@ -793,7 +778,8 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
               <button
                 type="button"
                 onClick={handleComplete}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-md bg-teal-600 hover:bg-teal-500 text-white text-xs font-semibold transition-colors"
+                disabled={images.length === 0}
+                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-md bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white text-xs font-semibold transition-colors"
               >
                 <Check className="w-3.5 h-3.5" />
                 Finish &amp; Open Workspace

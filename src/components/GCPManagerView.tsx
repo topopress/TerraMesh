@@ -638,7 +638,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
   const [recenterVersion, setRecenterVersion] = useState(0);
 
   const [showAddForm, setShowAddForm] = useState(false);
-  const [newLabel, setNewLabel] = useState('GCP-06');
+  const [newLabel, setNewLabel] = useState(() => `GCP-${String(gcps.length + 1).padStart(2, '0')}`);
   const [newType, setNewType] = useState<'3d_gcp' | '2d_gcp' | 'checkpoint'>('3d_gcp');
   const [newLat, setNewLat] = useState(terrain.originLat.toFixed(6));
   const [newLon, setNewLon] = useState(terrain.originLon.toFixed(6));
@@ -1054,6 +1054,14 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
 
         {/* GCP List Table */}
         <div className="flex-1 overflow-y-auto divide-y divide-white/6">
+          {gcps.length === 0 && (
+            <div className="p-6 text-center text-xs text-slate-400 space-y-2">
+              <p className="text-slate-300 font-medium">No Ground Control Points yet</p>
+              <p className="leading-relaxed">
+                Click &quot;Add GCP&quot; to enter survey coordinates or click &quot;CSV&quot; to import a control point file.
+              </p>
+            </div>
+          )}
           {gcps.map((g) => {
             const proj = projectWGS84ToCRS(g.lat, g.lon, g.elevationM, activeCRS, siteCalibration);
             const selected = activeGcp?.id === g.id;

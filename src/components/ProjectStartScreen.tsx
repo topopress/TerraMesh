@@ -14,6 +14,7 @@ import type { GPUInfo, ProjectSummary } from '../types/photogrammetry';
 interface ProjectStartScreenProps {
   recentProjects: ProjectSummary[];
   gpuInfo: GPUInfo;
+  openError?: string | null;
   onStartNewProject: () => void;
   onOpenRecentProject: (project: ProjectSummary) => void;
   onOpenProjectFile: (file: File) => void;
@@ -23,6 +24,7 @@ interface ProjectStartScreenProps {
 export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
   recentProjects,
   gpuInfo,
+  openError,
   onStartNewProject,
   onOpenRecentProject,
   onOpenProjectFile,
@@ -117,6 +119,9 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                   Browse for an existing <span className="font-mono text-slate-300">.tmproj</span> project file on disk to resume GCP marking, measurements, or exports.
                 </p>
               </button>
+              {openError && (
+                <p className="text-xs text-rose-400 px-1">{openError}</p>
+              )}
             </div>
 
             {/* Hardware & Workflow Summary */}
@@ -133,7 +138,7 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
             </div>
           </div>
 
-          {/* Right Column: Recent & Sample Projects */}
+          {/* Right Column: Recent Projects */}
           <div className="lg:col-span-7 rounded-lg border border-white/10 bg-[#141a23] overflow-hidden">
             <div className="px-5 py-4 border-b border-white/8 flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -164,11 +169,6 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                         <span className="text-sm font-semibold text-slate-100 truncate">
                           {proj.name}
                         </span>
-                        {proj.isSample && (
-                          <span className="text-[11px] text-amber-400 font-medium shrink-0">
-                            Sample Dataset
-                          </span>
-                        )}
                       </div>
                       <div className="text-[11px] font-mono text-slate-500 truncate">
                         {proj.locationPath}
@@ -201,18 +201,16 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                       >
                         Open
                       </button>
-                      {!proj.isSample && (
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteRecentProject(proj.id);
-                          }}
-                          className="p-1.5 text-slate-500 hover:text-rose-400 rounded"
-                          title="Remove from recent projects"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteRecentProject(proj.id);
+                        }}
+                        className="p-1.5 text-slate-500 hover:text-rose-400 rounded"
+                        title="Remove from recent projects"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 );
@@ -220,7 +218,7 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
 
               {recentProjects.length === 0 && (
                 <div className="p-10 text-center text-xs text-slate-400">
-                  No recent projects yet. Click &quot;New Project...&quot; to begin.
+                  No recent projects yet. Click &quot;New Project...&quot; or &quot;Open Project...&quot; to begin.
                 </div>
               )}
             </div>

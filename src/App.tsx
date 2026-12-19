@@ -33,13 +33,9 @@ import type {
 } from './types/photogrammetry';
 import { CRS_CATALOG, DEFAULT_CRS, wgs84ToLocal } from './lib/geospatial/crsDatabase';
 import { parseJpegExif } from './lib/geospatial/exifParser';
-import {
-  buildDefaultDroneImages,
-  buildDefaultGCPs,
-  buildTerrainDataset,
-} from './lib/geospatial/terrainEngine';
+import { buildTerrainDataset } from './lib/geospatial/terrainEngine';
 import { generateContours } from './lib/geospatial/contours';
-import { buildDefaultMeasurements, computeMeasurementMetrics } from './lib/geospatial/measurements';
+import { computeMeasurementMetrics } from './lib/geospatial/measurements';
 import {
   CAMERA_PRESETS,
   DEFAULT_ROLLING_SHUTTER,
@@ -55,47 +51,74 @@ import { GCPManagerView } from './components/GCPManagerView';
 import { CalibrationAndCRSView } from './components/CalibrationAndCRSView';
 import { ExportAndBuildView } from './components/ExportAndBuildView';
 import { ProcessingBar } from './components/ProcessingBar';
+import { StartupSplash } from './components/StartupSplash';
 
 const RECENT_STORAGE_KEY = 'terramesh_recent_projects_v1';
+const PROJECT_SNAPSHOT_PREFIX = 'terramesh_project_state_v1_';
 
-const SAMPLE_PROJECT_SUMMARY: ProjectSummary = {
-  id: 'sample-boulder-quarry',
-  name: 'Boulder Ridge Quarry Survey',
-  locationPath: 'C:\\Users\\Surveyor\\Documents\\TerraMesh\\Boulder_Ridge_Quarry.tmproj',
-  createdAt: '2026-10-14T15:10:00Z',
-  modifiedAt: '2026-10-14T16:45:00Z',
-  imageCount: 24,
-  crsEpsg: DEFAULT_CRS.epsg,
-  crsName: DEFAULT_CRS.name,
-  unitSystem: 'us_ft',
-  template: '3d_maps',
-  completedSteps: { step1: true, step2: true, step3: true },
-  isSample: true,
-};
+interface SavedProjectSnapshot {
+  originLat: number;
+  originLon: number;
+  baseElevationM: number;
+  images: DroneImage[];
+  gcps: GroundControlPoint[];
+  measurements: MeasurementItem[];
+}
 
 function loadRecentProjects(): ProjectSummary[] {
   try {
     const raw = localStorage.getItem(RECENT_STORAGE_KEY);
-    if (!raw) return [SAMPLE_PROJECT_SUMMARY];
-    const parsed = JSON.parse(raw) as ProjectSummary[];
-    if (!Array.isArray(parsed) || parsed.length === 0) return [SAMPLE_PROJECT_SUMMARY];
-    const hasSample = parsed.some((p) => p.id === SAMPLE_PROJECT_SUMMARY.id);
-    return hasSample ? parsed : [...parsed, SAMPLE_PROJECT_SUMMARY];
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Array<ProjectSummary & { isSample?: boolean }>;
+    if (!Array.isArray(parsed)) return [];
+    // Purge any legacy sample entry that may have been stored previously
+    return parsed
+      .filter((p) => p && !p.isSample && p.id !== 'sample-boulder-quarry')
+      .map(({ isSample: _drop, ...clean }) => clean);
   } catch {
-    return [SAMPLE_PROJECT_SUMMARY];
+    return [];
+  }
+}
+
+function saveProjectSnapshot(id: string, snapshot: SavedProjectSnapshot): void {
+  try {
+    const compact: SavedProjectSnapshot = {
+      ...snapshot,
+      images: snapshot.images.map(({ previewUrl: _omit, ...rest }) => rest),
+    };
+    localStorage.setItem(`${PROJECT_SNAPSHOT_PREFIX}${id}`, JSON.stringify(compact));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+function loadProjectSnapshot(id: string): SavedProjectSnapshot | null {
+  try {
+    const raw = localStorage.getItem(`${PROJECT_SNAPSHOT_PREFIX}${id}`);
+    if (!raw) return null;
+    return JSON.parse(raw) as SavedProjectSnapshot;
+  } catch {
+    return null;
   }
 }
 
 export default function App() {
+  // Show web splash preview on launch; inside packaged Windows Electron, the native splash window runs first
+  const [showStartupSplash, setShowStartupSplash] = useState<boolean>(() => {
+    const win = window as Window & { terrameshDesktop?: { isDesktop?: boolean } };
+    return !win.terrameshDesktop?.isDesktop;
+  });
+
   // App lifecycle mode: Start Screen (Create/Open Project) vs Active Project Workspace
   const [projectLoaded, setProjectLoaded] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectSummary[]>(loadRecentProjects);
+  const [openError, setOpenError] = useState<string | null>(null);
 
   // Active Project Metadata
-  const [projectId, setProjectId] = useState<string>(SAMPLE_PROJECT_SUMMARY.id);
-  const [projectName, setProjectName] = useState<string>(SAMPLE_PROJECT_SUMMARY.name);
-  const [projectPath, setProjectPath] = useState<string>(SAMPLE_PROJECT_SUMMARY.locationPath);
+  const [projectId, setProjectId] = useState<string>('');
+  const [projectName, setProjectName] = useState<string>('Untitled Project');
+  const [projectPath, setProjectPath] = useState<string>('');
   const [projectTemplate, setProjectTemplate] = useState<ProcessingTemplateId>('3d_maps');
 
   // Workspace navigation & Pix4D-style Left Layers sidebar
@@ -117,9 +140,9 @@ export default function App() {
     step3: true,
   });
   const [completedSteps, setCompletedSteps] = useState<StepCompletion>({
-    step1: true,
-    step2: true,
-    step3: true,
+    step1: false,
+    step2: false,
+    step3: false,
   });
   const [isProcessing, setIsProcessing] = useState(false);
   const [runningStep, setRunningStep] = useState<ProcessingStepKey | null>(null);
@@ -131,14 +154,10 @@ export default function App() {
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('us_ft');
   const [activeCRS, setActiveCRS] = useState<CRSDefinition>(DEFAULT_CRS);
   const [terrain, setTerrain] = useState<TerrainDataset>(() => buildTerrainDataset());
-  const [images, setImages] = useState<DroneImage[]>(() => buildDefaultDroneImages(terrain));
-  const [gcps, setGcps] = useState<GroundControlPoint[]>(() =>
-    buildDefaultGCPs(terrain, buildDefaultDroneImages(terrain))
-  );
-  const [selectedGcpId, setSelectedGcpId] = useState<string | null>('gcp-1');
-  const [measurements, setMeasurements] = useState<MeasurementItem[]>(() =>
-    buildDefaultMeasurements(terrain)
-  );
+  const [images, setImages] = useState<DroneImage[]>([]);
+  const [gcps, setGcps] = useState<GroundControlPoint[]>([]);
+  const [selectedGcpId, setSelectedGcpId] = useState<string | null>(null);
+  const [measurements, setMeasurements] = useState<MeasurementItem[]>([]);
 
   const [contourSettings, setContourSettings] = useState<ContourSettings>({
     enabled: true,
@@ -282,9 +301,7 @@ export default function App() {
         currentTerrain = nextTerrain;
         setTerrain(nextTerrain);
         setMeasurements((prev) =>
-          prev.length > 0
-            ? prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
-            : buildDefaultMeasurements(nextTerrain)
+          prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
         );
         updatedCompletion = { ...updatedCompletion, step1: true, step2: true };
         setCompletedSteps(updatedCompletion);
@@ -311,20 +328,29 @@ export default function App() {
     setStatusDetail('');
 
     // Update saved project summary progress
-    upsertRecentProject({
-      id: projectId,
-      name: projectName,
-      locationPath: projectPath,
-      createdAt: new Date().toISOString(),
-      modifiedAt: new Date().toISOString(),
-      imageCount: images.length,
-      crsEpsg: activeCRS.epsg,
-      crsName: activeCRS.name,
-      unitSystem,
-      template: projectTemplate,
-      completedSteps: updatedCompletion,
-      isSample: projectId === SAMPLE_PROJECT_SUMMARY.id,
-    });
+    if (projectId) {
+      upsertRecentProject({
+        id: projectId,
+        name: projectName,
+        locationPath: projectPath,
+        createdAt: new Date().toISOString(),
+        modifiedAt: new Date().toISOString(),
+        imageCount: images.length,
+        crsEpsg: activeCRS.epsg,
+        crsName: activeCRS.name,
+        unitSystem,
+        template: projectTemplate,
+        completedSteps: updatedCompletion,
+      });
+      saveProjectSnapshot(projectId, {
+        originLat: currentTerrain.originLat,
+        originLon: currentTerrain.originLon,
+        baseElevationM: currentTerrain.baseElevationM,
+        images,
+        gcps,
+        measurements,
+      });
+    }
   };
 
   // Finish New Project Wizard
@@ -332,16 +358,21 @@ export default function App() {
     const newId = `proj_${Date.now()}`;
     const originLat = res.images[0]?.lat ?? 40.015;
     const originLon = res.images[0]?.lon ?? -105.2705;
+    const baseElevationM =
+      res.images[0]?.altitudeM !== undefined
+        ? Math.max(0, Math.round(res.images[0].altitudeM - 68))
+        : 1640;
+
     const freshTerrain = buildTerrainDataset({
       name: res.name,
       originLat,
       originLon,
-      baseElevationM: 1640,
+      baseElevationM,
     });
 
-    const freshGcps = buildDefaultGCPs(freshTerrain, res.images);
-    const freshMeasurements = buildDefaultMeasurements(freshTerrain);
+    const uncalibratedImgs = res.images.map((i) => ({ ...i, calibrated: false }));
 
+    setOpenError(null);
     setProjectId(newId);
     setProjectName(res.name);
     setProjectPath(res.locationPath);
@@ -349,10 +380,10 @@ export default function App() {
     setActiveCRS(res.crs);
     setUnitSystem(res.unitSystem);
     setTerrain(freshTerrain);
-    setImages(res.images.map((i) => ({ ...i, calibrated: false })));
-    setGcps(freshGcps);
-    setSelectedGcpId(freshGcps[0]?.id ?? null);
-    setMeasurements(freshMeasurements);
+    setImages(uncalibratedImgs);
+    setGcps([]);
+    setSelectedGcpId(null);
+    setMeasurements([]);
     setSiteCalibration((prev) => ({
       ...prev,
       enabled: false,
@@ -360,7 +391,7 @@ export default function App() {
       originLon,
     }));
 
-    // Brand new project starts unprocessed so user can run Step 1, Step 2, Step 3 individually or all 3!
+    // Brand new project starts unprocessed so user can run Step 1, Step 2, Step 3 individually or all 3
     const initialDone: StepCompletion = { step1: false, step2: false, step3: false };
     setCompletedSteps(initialDone);
     setSelectedSteps(res.initialStepSelection);
@@ -379,12 +410,21 @@ export default function App() {
       locationPath: res.locationPath,
       createdAt: new Date().toISOString(),
       modifiedAt: new Date().toISOString(),
-      imageCount: res.images.length,
+      imageCount: uncalibratedImgs.length,
       crsEpsg: res.crs.epsg,
       crsName: res.crs.name,
       unitSystem: res.unitSystem,
       template: res.template,
       completedSteps: initialDone,
+    });
+
+    saveProjectSnapshot(newId, {
+      originLat,
+      originLon,
+      baseElevationM,
+      images: uncalibratedImgs,
+      gcps: [],
+      measurements: [],
     });
 
     setWizardOpen(false);
@@ -398,20 +438,32 @@ export default function App() {
     }
   };
 
-  // Open Recent or Sample Project
+  // Open Recent Project
   const handleOpenRecentProject = (summary: ProjectSummary) => {
     const matchedCRS =
-      CRS_CATALOG.find((c) => c.epsg === summary.crsEpsg && (summary.unitSystem === 'us_ft' ? c.units === 'us-ft' : c.units === 'm')) ||
+      CRS_CATALOG.find(
+        (c) =>
+          c.epsg === summary.crsEpsg &&
+          (summary.unitSystem === 'us_ft' ? c.units === 'us-ft' : c.units === 'm')
+      ) ||
       CRS_CATALOG.find((c) => c.epsg === summary.crsEpsg) ||
       DEFAULT_CRS;
 
-    const loadedTerrain = buildTerrainDataset({ name: summary.name });
-    const loadedImgs = buildDefaultDroneImages(loadedTerrain).map((im) => ({
+    const snapshot = loadProjectSnapshot(summary.id);
+    const loadedTerrain = buildTerrainDataset({
+      name: summary.name,
+      originLat: snapshot?.originLat ?? 40.015,
+      originLon: snapshot?.originLon ?? -105.2705,
+      baseElevationM: snapshot?.baseElevationM ?? 1640,
+    });
+    const loadedImgs = (snapshot?.images ?? []).map((im) => ({
       ...im,
       calibrated: summary.completedSteps.step1,
     }));
-    const loadedGcps = buildDefaultGCPs(loadedTerrain, loadedImgs);
+    const loadedGcps = snapshot?.gcps ?? [];
+    const loadedMeasurements = snapshot?.measurements ?? [];
 
+    setOpenError(null);
     setProjectId(summary.id);
     setProjectName(summary.name);
     setProjectPath(summary.locationPath);
@@ -422,7 +474,7 @@ export default function App() {
     setImages(loadedImgs);
     setGcps(loadedGcps);
     setSelectedGcpId(loadedGcps[0]?.id ?? null);
-    setMeasurements(buildDefaultMeasurements(loadedTerrain));
+    setMeasurements(loadedMeasurements);
     setCompletedSteps(summary.completedSteps);
     setSelectedSteps({
       step1: !summary.completedSteps.step1,
@@ -441,13 +493,17 @@ export default function App() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object') {
+        setOpenError('Invalid .tmproj file format.');
+        return;
+      }
       const name = parsed.name || file.name.replace(/\.tmproj$/i, '');
       const crs: CRSDefinition = parsed.crs || DEFAULT_CRS;
       const units: UnitSystem = parsed.unitSystem || 'us_ft';
       const doneSteps: StepCompletion = parsed.completedSteps || {
-        step1: true,
-        step2: true,
-        step3: true,
+        step1: false,
+        step2: false,
+        step3: false,
       };
       const loadedTerrain = buildTerrainDataset({
         name,
@@ -455,16 +511,14 @@ export default function App() {
         originLon: parsed.originLon ?? -105.2705,
         baseElevationM: parsed.baseElevationM ?? 1640,
       });
-      const loadedImgs: DroneImage[] =
-        Array.isArray(parsed.images) && parsed.images.length > 0
-          ? parsed.images
-          : buildDefaultDroneImages(loadedTerrain);
-      const loadedGcps: GroundControlPoint[] =
-        Array.isArray(parsed.gcps) && parsed.gcps.length > 0
-          ? parsed.gcps
-          : buildDefaultGCPs(loadedTerrain, loadedImgs);
+      const loadedImgs: DroneImage[] = Array.isArray(parsed.images) ? parsed.images : [];
+      const loadedGcps: GroundControlPoint[] = Array.isArray(parsed.gcps) ? parsed.gcps : [];
+      const loadedMeasurements: MeasurementItem[] = Array.isArray(parsed.measurements)
+        ? parsed.measurements
+        : [];
 
       const id = parsed.id || `proj_${Date.now()}`;
+      setOpenError(null);
       setProjectId(id);
       setProjectName(name);
       setProjectPath(parsed.locationPath || file.name);
@@ -477,8 +531,7 @@ export default function App() {
       if (parsed.camera) setCamera(parsed.camera);
       if (parsed.rollingShutter) setRollingShutter(parsed.rollingShutter);
       if (parsed.contourSettings) setContourSettings(parsed.contourSettings);
-      if (Array.isArray(parsed.measurements)) setMeasurements(parsed.measurements);
-      else setMeasurements(buildDefaultMeasurements(loadedTerrain));
+      setMeasurements(loadedMeasurements);
       setCompletedSteps(doneSteps);
 
       upsertRecentProject({
@@ -495,11 +548,19 @@ export default function App() {
         completedSteps: doneSteps,
       });
 
+      saveProjectSnapshot(id, {
+        originLat: loadedTerrain.originLat,
+        originLon: loadedTerrain.originLon,
+        baseElevationM: loadedTerrain.baseElevationM,
+        images: loadedImgs,
+        gcps: loadedGcps,
+        measurements: loadedMeasurements,
+      });
+
       setProjectLoaded(true);
       setActiveTab('raycloud');
     } catch {
-      // Fallback to sample project if file is malformed
-      handleOpenRecentProject(SAMPLE_PROJECT_SUMMARY);
+      setOpenError('Could not open project file. Ensure it is a valid TerraMesh .tmproj file.');
     }
   };
 
@@ -628,18 +689,30 @@ export default function App() {
         <ProjectStartScreen
           recentProjects={recentProjects}
           gpuInfo={gpuInfo}
-          onStartNewProject={() => setWizardOpen(true)}
+          openError={openError}
+          onStartNewProject={() => {
+            setOpenError(null);
+            setWizardOpen(true);
+          }}
           onOpenRecentProject={handleOpenRecentProject}
           onOpenProjectFile={handleOpenProjectFile}
-          onDeleteRecentProject={(id) =>
-            setRecentProjects((prev) => prev.filter((p) => p.id !== id))
-          }
+          onDeleteRecentProject={(id) => {
+            setRecentProjects((prev) => prev.filter((p) => p.id !== id));
+            try {
+              localStorage.removeItem(`${PROJECT_SNAPSHOT_PREFIX}${id}`);
+            } catch {
+              // ignore
+            }
+          }}
         />
         {wizardOpen && (
           <NewProjectWizard
             onCancel={() => setWizardOpen(false)}
             onFinish={handleWizardFinish}
           />
+        )}
+        {showStartupSplash && (
+          <StartupSplash onComplete={() => setShowStartupSplash(false)} />
         )}
       </>
     );

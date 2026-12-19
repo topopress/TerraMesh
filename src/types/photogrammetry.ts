@@ -230,6 +230,5 @@ export interface ProjectSummary {
   unitSystem: UnitSystem;
   template: ProcessingTemplateId;
   completedSteps: StepCompletion;
-  isSample?: boolean;
 }
 

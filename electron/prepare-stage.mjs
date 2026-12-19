@@ -23,15 +23,13 @@ fs.cpSync(path.join(rootDir, 'dist'), path.join(stageDir, 'dist'), {
   force: true,
 });
 
-// Copy Electron runtime entrypoints
-fs.copyFileSync(
-  path.join(rootDir, 'electron', 'main.cjs'),
-  path.join(stageDir, 'electron', 'main.cjs')
-);
-fs.copyFileSync(
-  path.join(rootDir, 'electron', 'preload.cjs'),
-  path.join(stageDir, 'electron', 'preload.cjs')
-);
+// Copy Electron runtime entrypoints & splash screen
+for (const fileName of ['main.cjs', 'preload.cjs', 'splash.html', 'splash-preload.cjs']) {
+  fs.copyFileSync(
+    path.join(rootDir, 'electron', fileName),
+    path.join(stageDir, 'electron', fileName)
+  );
+}
 
 // Write minimal production package.json with zero runtime dependencies
 // (all frontend code is bundled by Vite into dist/, preventing node_modules scanning/peer errors)

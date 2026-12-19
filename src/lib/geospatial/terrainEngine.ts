@@ -3,9 +3,8 @@ import type {
   GroundControlPoint,
   TerrainDataset,
 } from '../../types/photogrammetry';
-import { localToWGS84 } from './crsDatabase';
 
-// Deterministic fast value noise for realistic natural quarry / earthwork micro-relief
+// Deterministic fast value noise for natural terrain micro-relief
 function hash2(ix: number, iz: number): number {
   const n = Math.sin(ix * 127.1 + iz * 311.7) * 43758.5453123;
   return n - Math.floor(n);
@@ -211,7 +210,7 @@ export function buildTerrainDataset(
     gsdCmPx?: number;
   }
 ): TerrainDataset {
-  const name = options?.name ?? 'Boulder Ridge Quarry Survey';
+  const name = options?.name ?? 'Untitled Project';
   const originLat = options?.originLat ?? 40.015;
   const originLon = options?.originLon ?? -105.2705;
   const baseElevationM = options?.baseElevationM ?? 1640.0;
@@ -322,64 +321,6 @@ export function buildTerrainDataset(
 }
 
 /**
- * Generates a realistic 24-frame serpentine drone mapping grid (80% frontlap, 70% sidelap)
- * over the terrain site.
- */
-export function buildDefaultDroneImages(terrain: TerrainDataset): DroneImage[] {
-  const images: DroneImage[] = [];
-  const lines = 4;
-  const photosPerLine = 6;
-  const flightAltLocal = 68; // 68m AGL
-
-  let idx = 1;
-  for (let row = 0; row < lines; row++) {
-    const z = -52 + (row / (lines - 1)) * 104;
-    const reverse = row % 2 === 1;
-    for (let col = 0; col < photosPerLine; col++) {
-      const c = reverse ? photosPerLine - 1 - col : col;
-      const x = -68 + (c / (photosPerLine - 1)) * 136;
-      const jitterX = Math.sin(idx * 1.9) * 1.1;
-      const jitterZ = Math.cos(idx * 2.3) * 0.9;
-      const localX = x + jitterX;
-      const localZ = z + jitterZ;
-      const localY = flightAltLocal + Math.sin(idx * 0.7) * 0.8;
-
-      const geo = localToWGS84(
-        localX,
-        localY,
-        localZ,
-        terrain.originLat,
-        terrain.originLon,
-        terrain.baseElevationM
-      );
-
-      images.push({
-        id: `img_${String(idx).padStart(4, '0')}`,
-        filename: `DJI_20261014_${String(idx).padStart(4, '0')}_D.JPG`,
-        width: 5280,
-        height: 3956,
-        lat: geo.lat,
-        lon: geo.lon,
-        altitudeM: geo.elevationM,
-        localX,
-        localY,
-        localZ,
-        omegaDeg: Number((Math.sin(idx * 1.7) * 2.1).toFixed(2)),
-        phiDeg: Number((Math.cos(idx * 1.3) * 1.9).toFixed(2)),
-        kappaDeg: reverse ? 180 + Number((Math.sin(idx) * 2.4).toFixed(1)) : Number((Math.cos(idx) * 2.4).toFixed(1)),
-        focalLengthMm: 12.29,
-        cameraModel: 'DJI Mavic 3 Enterprise (M3E)',
-        timestamp: `2026-10-14T15:${String(12 + Math.floor(idx / 6)).padStart(2, '0')}:${String((idx * 7) % 60).padStart(2, '0')}Z`,
-        calibrated: true,
-        keypointsCount: 18400 + ((idx * 1397) % 6200),
-      });
-      idx++;
-    }
-  }
-  return images;
-}
-
-/**
  * Projects a 3D world point (localX, localY, localZ) into a drone camera image's normalized (u, v) coordinates.
  * Returns null if the point is outside the camera frustum footprint.
  */
@@ -414,79 +355,7 @@ export function projectWorldToDroneImage(
 }
 
 /**
- * Generates 6 realistic Ground Control Points distributed around the survey perimeter and center,
- * automatically linked with sub-pixel marks in overlapping drone images.
- */
-export function buildDefaultGCPs(
-  terrain: TerrainDataset,
-  images: DroneImage[]
-): GroundControlPoint[] {
-  const specs: Array<{
-    id: string;
-    label: string;
-    type: '3d_gcp' | '2d_gcp' | 'checkpoint';
-    x: number;
-    z: number;
-  }> = [
-    { id: 'gcp-1', label: 'GCP-01 (NW Bench)', type: '3d_gcp', x: -58, z: -44 },
-    { id: 'gcp-2', label: 'GCP-02 (NE Pad)', type: '3d_gcp', x: 56, z: -42 },
-    { id: 'gcp-3', label: 'GCP-03 (Haul Center)', type: '3d_gcp', x: -6, z: 2 },
-    { id: 'gcp-4', label: 'GCP-04 (SW Rim)', type: '3d_gcp', x: -60, z: 42 },
-    { id: 'gcp-5', label: 'GCP-05 (SE Access)', type: '3d_gcp', x: 54, z: 44 },
-    { id: 'gcp-6', label: 'CP-01 (Stockpile Toe)', type: 'checkpoint', x: 28, z: -8 },
-  ];
-
-  return specs.map((s, idx) => {
-    const localY = sampleTerrainElevation(terrain, s.x, s.z);
-    const geo = localToWGS84(
-      s.x,
-      localY,
-      s.z,
-      terrain.originLat,
-      terrain.originLon,
-      terrain.baseElevationM
-    );
-
-    const marks = [];
-    for (const img of images) {
-      const proj = projectWorldToDroneImage(s.x, localY, s.z, img);
-      if (proj) {
-        // Add subtle realistic ~0.4 px marking jitter
-        const jitterU = Math.sin(idx * 3.1 + img.localX) * 0.0004;
-        const jitterV = Math.cos(idx * 2.7 + img.localZ) * 0.0004;
-        const errPx = Number((0.28 + Math.abs(Math.sin(idx * 5 + img.localX)) * 0.55).toFixed(2));
-        marks.push({
-          imageId: img.id,
-          u: Math.max(0.02, Math.min(0.98, proj.u + jitterU)),
-          v: Math.max(0.02, Math.min(0.98, proj.v + jitterV)),
-          reprojectionErrorPx: errPx,
-          verified: true,
-        });
-      }
-    }
-
-    return {
-      id: s.id,
-      label: s.label,
-      type: s.type,
-      lat: geo.lat,
-      lon: geo.lon,
-      elevationM: geo.elevationM,
-      localX: s.x,
-      localY,
-      localZ: s.z,
-      accuracyHorizM: 0.02,
-      accuracyVertM: 0.03,
-      errorXm: Number((Math.sin(idx * 1.4) * 0.014).toFixed(4)),
-      errorYm: Number((Math.cos(idx * 1.9) * 0.016).toFixed(4)),
-      errorZm: Number((Math.sin(idx * 2.6) * 0.024).toFixed(4)),
-      marks,
-    };
-  });
-}
-
-/**
- * Renders an authentic synthetic nadir drone photograph onto an HTMLCanvasElement for a given DroneImage,
+ * Renders a nadir drone photograph onto an HTMLCanvasElement for a given DroneImage,
  * including high-contrast black/white surveying checkerboard GCP ground targets visible in the terrain!
  */
 export function renderDroneImageCanvas(
