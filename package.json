@@ -9,9 +9,9 @@
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "build:win": "ELECTRON_BUILD=true vite build && npx electron-builder --win --x64 --config electron-builder.json",
+    "build:win": "ELECTRON_BUILD=true vite build && node electron/prepare-stage.mjs && npx electron-builder --win --x64 --config electron-builder.json",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js release",
+    "clean": "rm -rf dist server.js release build-stage",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

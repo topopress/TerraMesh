@@ -1,21 +1,17 @@
 {
   "appId": "com.terramesh.photogrammetry",
   "productName": "TerraMesh",
-  "copyright": "Copyright © 2026 TerraMesh",
+  "copyright": "Copyright (c) 2026 TerraMesh",
+  "asar": true,
   "npmRebuild": false,
   "buildDependenciesFromSource": false,
   "directories": {
+    "app": "build-stage",
     "output": "release"
   },
   "files": [
-    "dist/**/*",
-    "electron/**/*",
-    "package.json",
-    "!node_modules/**/*"
+    "**/*"
   ],
-  "extraMetadata": {
-    "main": "electron/main.cjs"
-  },
   "win": {
     "signAndEditExecutable": false,
     "target": [
@@ -27,13 +23,16 @@
         "target": "portable",
         "arch": ["x64"]
       }
-    ],
-    "artifactName": "${productName}-${version}-${target}-x64.${ext}"
+    ]
   },
   "nsis": {
+    "artifactName": "${productName}-${version}-Setup-${arch}.${ext}",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,
     "createStartMenuShortcut": true
+  },
+  "portable": {
+    "artifactName": "${productName}-${version}-Portable-${arch}.${ext}"
   }
 }
