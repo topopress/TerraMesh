@@ -3,6 +3,7 @@ import type {
   CRSDefinition,
   LocalSiteCalibration,
   TerrainDataset,
+  UnitSystem,
 } from '../../types/photogrammetry';
 import { localToWGS84, METERS_TO_US_FT, projectWGS84ToCRS } from '../geospatial/crsDatabase';
 
@@ -10,21 +11,23 @@ import { localToWGS84, METERS_TO_US_FT, projectWGS84ToCRS } from '../geospatial/
  * Generates a valid AutoCAD DXF R12 ASCII file containing true 3D POLYLINE entities
  * on separated CONTOUR_MAJOR (ACI 30 / Amber) and CONTOUR_MINOR (ACI 8 / Gray) layers,
  * with coordinates projected into the user's active State Plane / UTM / Custom CRS,
- * plus optional TEXT elevation labels along major index contours.
+ * plus optional TEXT elevation labels along major index contours in the project's active units.
  */
 export function exportContoursToDXF(
   contours: ContourLine[],
   terrain: TerrainDataset,
   crs: CRSDefinition,
   includeLabels: boolean,
-  siteCal?: LocalSiteCalibration
+  siteCal?: LocalSiteCalibration,
+  unitSystem?: UnitSystem
 ): Blob {
   const lines: string[] = [];
   const push = (code: number, value: string | number) => {
     lines.push(String(code), String(value));
   };
 
-  const isFeet = crs.units === 'us-ft' || crs.units === 'ft';
+  const isFeet = unitSystem ? unitSystem === 'us_ft' : crs.units === 'us-ft' || crs.units === 'ft';
+  const crsIsFeet = crs.units === 'us-ft' || crs.units === 'ft';
   const elevUnitSuffix = isFeet ? ' ft' : ' m';
 
   // Compute projected extents for DXF HEADER
@@ -46,7 +49,14 @@ export function exportContoursToDXF(
         terrain.originLon,
         terrain.baseElevationM
       );
-      const p = projectWGS84ToCRS(wgs.lat, wgs.lon, wgs.elevationM, crs, siteCal);
+      const raw = projectWGS84ToCRS(wgs.lat, wgs.lon, wgs.elevationM, crs, siteCal);
+      const elevation =
+        isFeet === crsIsFeet
+          ? raw.elevation
+          : isFeet
+            ? raw.elevation * METERS_TO_US_FT
+            : raw.elevation / METERS_TO_US_FT;
+      const p = { ...raw, elevation };
       if (p.easting < minX) minX = p.easting;
       if (p.easting > maxX) maxX = p.easting;
       if (p.northing < minY) minY = p.northing;

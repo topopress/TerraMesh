@@ -165,6 +165,7 @@ export interface ContourSettings {
   enabled: boolean;
   intervalM: number;
   resolutionM: number;
+  baseElevationM?: number; // optional base contour offset in meters (default 0)
   majorIndexEvery: number;
   minVertices: number;
   smoothingPasses: number;
@@ -202,7 +203,8 @@ export interface TerrainDataset {
   pointCloudCount: number;
   pointPositions: Float32Array; // length pointCloudCount * 3 (localX, localY, localZ)
   pointColors: Uint8Array; // length pointCloudCount * 3
-  pointClassifications: Uint8Array; // ASPRS LAS class (2=Ground, 3=LowVeg, 5=HighVeg, 6=Building/Structure)
+  pointClassifications: Uint8Array; // ASPRS LAS class (2=Ground, 3=LowVeg, 5=HighVeg, 6=Building/Structure, 7=Disabled/Noise)
+  pointDisabledMask?: Uint8Array; // length pointCloudCount (0=Active/Enabled, 1=Disabled — excluded from DSM, Mesh & Contours)
   // Step 3: High-resolution True Orthorectified Mosaic (RGBA with alpha=0 outside real coverage)
   orthoRgba?: Uint8ClampedArray;
   orthoWidth?: number;
@@ -242,20 +244,91 @@ export interface StepCompletion {
 
 export type ProcessingTemplateId = '3d_maps' | '3d_models' | 'rapid' | 'ag_ortho';
 
+// Pix4Dmapper Step 1: Initial Processing Options
+export interface Step1Options {
+  keypointsImageScale: 2 | 1 | 0.5 | 0.25; // 1 = Full (Default), 0.5 = Rapid/Half, 0.25 = Quarter, 2 = Double
+  matchingPairsMode: 'aerial_grid' | 'free_flight' | 'exhaustive';
+  geometricallyVerifiedMatching: boolean; // Essential Matrix RANSAC geometric verification
+  targetedKeypointsMode: 'automatic' | 'custom';
+  targetedKeypointsCount: number; // Used when custom (default 10000)
+  calibrationMethod: 'standard' | 'alternative' | 'accurate_geo';
+  internalParamsOpt: 'all' | 'all_prior' | 'leading' | 'none';
+  externalParamsOpt: 'all' | 'none';
+  rematch: 'auto' | 'custom' | 'disabled'; // Epipolar-guided dense tie-point expansion pass
+}
+
+// Pix4Dmapper Step 2: Point Cloud and Mesh Options
 export interface DenseCloudOptions {
-  imageScale: 1 | 0.5 | 0.25; // Pix4D Image Scale (1 = Original, 0.5 = Half [Default], 0.25 = Quarter)
+  imageScale: 1 | 0.5 | 0.25 | 0.125; // Pix4D Image Scale (1 = Original, 0.5 = Half [Default], 0.25 = Quarter, 0.125 = Eighth)
   multiscale: boolean; // Coarse-to-fine pyramid depth initialization
+  pointDensity: 'low' | 'optimal' | 'high'; // Pix4D Point Density (Optimal default, High = Million+ points, Low = Fast)
   minMatches: 2 | 3 | 4 | 5 | 6; // Minimum number of agreeing views (Pix4D default = 3)
   matchingWindow: 7 | 9; // Correlation window size (7x7 nadir default, 9x9 oblique)
   noiseFiltering: 'mild' | 'standard' | 'strict'; // Depth-map + 3D SOR noise filtering strength
+  classifyPointCloud: boolean; // Automatic ASPRS ground / vegetation / structure classification
+  generateMesh: boolean; // Generate 3D Textured Mesh in Step 2
+  meshResolution: 'low' | 'medium' | 'high'; // Controls DSM/3D Mesh resolution
 }
+
+// Pix4Dmapper Step 3: DSM, Orthomosaic and Index Options
+export interface Step3Options {
+  resolutionMode: 'automatic' | 'custom';
+  customResolutionCmPx: number; // Used when resolutionMode === 'custom'
+  dsmNoiseFiltering: boolean; // Filter residual spikes before DSM rasterization
+  dsmSurfaceSmoothing: boolean; // Edge-preserving surface smoothing
+  dsmSmoothingType: 'sharp' | 'medium' | 'smooth';
+  dsmMethod: 'idw' | 'triangulation'; // Inverse Distance Weighting vs Triangulation
+  generateOrthomosaic: boolean;
+  orthoTransparency: boolean; // GeoTIFF alpha NoData outside flight coverage
+  generateContours: boolean;
+}
+
+export interface AllProcessingOptions {
+  step1: Step1Options;
+  step2: DenseCloudOptions;
+  step3: Step3Options;
+}
+
+export const DEFAULT_STEP1_OPTIONS: Step1Options = {
+  keypointsImageScale: 1,
+  matchingPairsMode: 'aerial_grid',
+  geometricallyVerifiedMatching: true,
+  targetedKeypointsMode: 'automatic',
+  targetedKeypointsCount: 10000,
+  calibrationMethod: 'standard',
+  internalParamsOpt: 'all',
+  externalParamsOpt: 'all',
+  rematch: 'auto',
+};
 
 export const DEFAULT_DENSE_CLOUD_OPTIONS: DenseCloudOptions = {
   imageScale: 0.5,
   multiscale: true,
+  pointDensity: 'optimal',
   minMatches: 3,
   matchingWindow: 7,
   noiseFiltering: 'standard',
+  classifyPointCloud: true,
+  generateMesh: true,
+  meshResolution: 'medium',
+};
+
+export const DEFAULT_STEP3_OPTIONS: Step3Options = {
+  resolutionMode: 'automatic',
+  customResolutionCmPx: 2.5,
+  dsmNoiseFiltering: true,
+  dsmSurfaceSmoothing: true,
+  dsmSmoothingType: 'medium',
+  dsmMethod: 'idw',
+  generateOrthomosaic: true,
+  orthoTransparency: true,
+  generateContours: true,
+};
+
+export const DEFAULT_PROCESSING_OPTIONS: AllProcessingOptions = {
+  step1: DEFAULT_STEP1_OPTIONS,
+  step2: DEFAULT_DENSE_CLOUD_OPTIONS,
+  step3: DEFAULT_STEP3_OPTIONS,
 };
 
 export interface ProjectSummary {

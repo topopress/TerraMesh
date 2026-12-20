@@ -77,19 +77,27 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
     window.setTimeout(() => setLastExportMsg(null), 5000);
   };
 
+  const isFeet = unitSystem === 'us_ft';
+  const unitLabel = isFeet ? 'ft' : 'm';
+  const toUnit = (m: number) => (isFeet ? m * METERS_TO_US_FT : m);
+  const fromUnit = (v: number) => (isFeet ? v / METERS_TO_US_FT : v);
+
+  const disabledPointCount = terrain.pointDisabledMask
+    ? terrain.pointDisabledMask.reduce((acc, v) => acc + (v === 1 ? 1 : 0), 0)
+    : 0;
+  const activePointCount = Math.max(0, terrain.pointCloudCount - disabledPointCount);
+
   const handleExportLAS = () => {
     setBusyExport('las');
     window.setTimeout(() => {
       try {
-        const blob = exportPointCloudToLAS(terrain, activeCRS, siteCalibration);
+        const blob = exportPointCloudToLAS(terrain, activeCRS, siteCalibration, false);
         const filename = `terramesh_pointcloud_${activeCRS.epsg.replace(':', '_')}.las`;
         triggerFileDownload(blob, filename);
         announce(
-          `Exported ${terrain.pointCloudCount.toLocaleString()} RGB classified points to ${filename} (${(
-            blob.size /
-            1024 /
-            1024
-          ).toFixed(2)} MB).`
+          `Exported ${activePointCount.toLocaleString()} active RGB classified points${
+            disabledPointCount > 0 ? ` (${disabledPointCount.toLocaleString()} disabled excluded)` : ''
+          } to ${filename} (${(blob.size / 1024 / 1024).toFixed(2)} MB).`
         );
       } finally {
         setBusyExport(null);
@@ -122,12 +130,15 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
           terrain,
           activeCRS,
           contourSettings.includeLabels,
-          siteCalibration
+          siteCalibration,
+          unitSystem
         );
-        const filename = `terramesh_contours_${contourSettings.intervalM}m.dxf`;
+        const intervalDisp = Number(toUnit(contourSettings.intervalM).toFixed(2));
+        const resDisp = Number(toUnit(contourSettings.resolutionM).toFixed(2));
+        const filename = `terramesh_contours_${intervalDisp}${unitLabel}.dxf`;
         triggerFileDownload(blob, filename);
         announce(
-          `Exported ${contours.length} 3D contour polylines (interval ${contourSettings.intervalM}m, resolution ${contourSettings.resolutionM}m) to ${filename}.`
+          `Exported ${contours.length} 3D contour polylines (interval ${intervalDisp} ${unitLabel}, resolution ${resDisp} ${unitLabel}) to ${filename}.`
         );
       } finally {
         setBusyExport(null);
@@ -212,13 +223,10 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
     announce('Exported photogrammetry quality & bundle adjustment report (JSON).');
   };
 
-  const isFeet = unitSystem === 'us_ft';
-  const intervalDisplay = isFeet
-    ? `${(contourSettings.intervalM * METERS_TO_US_FT).toFixed(2)} ft`
-    : `${contourSettings.intervalM.toFixed(2)} m`;
-  const resDisplay = isFeet
-    ? `${(contourSettings.resolutionM * METERS_TO_US_FT).toFixed(2)} ft`
-    : `${contourSettings.resolutionM.toFixed(2)} m`;
+  const intervalUnitVal = Number(toUnit(contourSettings.intervalM).toFixed(2));
+  const resUnitVal = Number(toUnit(contourSettings.resolutionM).toFixed(2));
+  const baseUnitVal = Number(toUnit(contourSettings.baseElevationM ?? 0).toFixed(2));
+  const intervalPresets = isFeet ? [0.5, 1, 2, 5, 10] : [0.25, 0.5, 1, 2, 5];
 
   return (
     <div className="w-full h-full overflow-y-auto bg-[#0d1117] p-6">
@@ -289,10 +297,10 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
               <Mountain className="w-4 h-4 text-amber-400" />
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">
-                  Step 3 — Contour Lines &amp; AutoCAD DXF Export
+                  Step 3 — Contour Lines &amp; AutoCAD DXF Export ({isFeet ? 'US Survey Feet' : 'Meters'})
                 </h2>
                 <p className="text-xs text-slate-400">
-                  User-specified contour interval and grid resolution — updates live in rayCloud &amp; Orthomosaic
+                  Contours snap natively in {isFeet ? 'feet (ft)' : 'meters (m)'} matching your project units — updates live in rayCloud &amp; Orthomosaic
                 </p>
               </div>
             </div>
@@ -306,43 +314,96 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="text-slate-400 mr-1">Quick Interval ({unitLabel}):</span>
+            {intervalPresets.map((preset) => {
+              const active = Math.abs(intervalUnitVal - preset) < 0.05;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() =>
+                    onChangeContourSettings({
+                      ...contourSettings,
+                      intervalM: fromUnit(preset),
+                    })
+                  }
+                  className={`px-2.5 py-1 rounded border font-mono transition-colors ${
+                    active
+                      ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
+                      : 'border-white/10 bg-[#0d1117] text-slate-300 hover:border-white/25'
+                  }`}
+                >
+                  {preset} {unitLabel}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-6 gap-3 text-xs font-mono tabular-nums">
             <div>
               <label className="block font-sans text-[11px] text-slate-400 mb-1">
-                Interval (m) · {intervalDisplay}
+                Interval ({unitLabel})
               </label>
               <input
                 type="number"
-                step="0.25"
-                min="0.25"
-                max="20"
-                value={contourSettings.intervalM}
-                onChange={(e) =>
-                  onChangeContourSettings({
-                    ...contourSettings,
-                    intervalM: Math.max(0.25, parseFloat(e.target.value) || 1),
-                  })
-                }
+                step={isFeet ? '0.5' : '0.25'}
+                min={isFeet ? '0.25' : '0.1'}
+                max={isFeet ? '100' : '30'}
+                value={intervalUnitVal}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 0) {
+                    onChangeContourSettings({
+                      ...contourSettings,
+                      intervalM: fromUnit(Math.max(isFeet ? 0.25 : 0.1, v)),
+                    });
+                  }
+                }}
                 className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
               />
             </div>
 
             <div>
               <label className="block font-sans text-[11px] text-slate-400 mb-1">
-                Resolution (m) · {resDisplay}
+                Resolution ({unitLabel})
               </label>
               <input
                 type="number"
-                step="0.5"
-                min="0.5"
-                max="15"
-                value={contourSettings.resolutionM}
-                onChange={(e) =>
-                  onChangeContourSettings({
-                    ...contourSettings,
-                    resolutionM: Math.max(0.5, parseFloat(e.target.value) || 2),
-                  })
-                }
+                step={isFeet ? '1' : '0.5'}
+                min={isFeet ? '1' : '0.25'}
+                max={isFeet ? '60' : '20'}
+                value={resUnitVal}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v) && v > 0) {
+                    onChangeContourSettings({
+                      ...contourSettings,
+                      resolutionM: fromUnit(Math.max(isFeet ? 0.5 : 0.25, v)),
+                    });
+                  }
+                }}
+                className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                Contour Base ({unitLabel})
+              </label>
+              <input
+                type="number"
+                step={isFeet ? '1' : '0.5'}
+                value={baseUnitVal}
+                onChange={(e) => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v)) {
+                    onChangeContourSettings({
+                      ...contourSettings,
+                      baseElevationM: fromUnit(v),
+                    });
+                  }
+                }}
                 className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
               />
             </div>
@@ -398,7 +459,7 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
                   }
                   className="accent-amber-500"
                 />
-                DXF Text Labels
+                DXF Labels ({unitLabel})
               </label>
             </div>
           </div>
@@ -445,7 +506,8 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
               </div>
               <h3 className="text-sm font-semibold text-slate-100">Dense Classified Point Cloud</h3>
               <p className="text-xs text-slate-400 leading-relaxed">
-                Binary Point Data Record Format 2 with {terrain.pointCloudCount.toLocaleString()} georeferenced points in {activeCRS.epsg}, 16-bit RGB channels, intensity, ASPRS ground/stockpile classes, and CRS VLR.
+                Binary Point Data Record Format 2 with {activePointCount.toLocaleString()} active georeferenced points
+                {disabledPointCount > 0 ? ` (${disabledPointCount.toLocaleString()} disabled excluded)` : ''} in {activeCRS.epsg}, 16-bit RGB channels, intensity, ASPRS ground/stockpile classes, and CRS VLR.
               </p>
             </div>
             <button

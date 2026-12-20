@@ -6,6 +6,8 @@ app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 app.commandLine.appendSwitch('enable-unsafe-webgpu');
+// Allow large multi-hundred-image photogrammetry projects (20M–100M+ dense points) to use workstation RAM
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=16384');
 
 let splashWindow = null;
 let mainWindow = null;

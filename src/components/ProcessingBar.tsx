@@ -1,13 +1,15 @@
 import React, { useState } from 'react';
-import { Check, Loader2, Play, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
+import { Check, Loader2, Play, SlidersHorizontal, Square } from 'lucide-react';
 import type {
-  DenseCloudOptions,
+  AllProcessingOptions,
+  ContourSettings,
   GPUInfo,
   ProcessingStepKey,
   StepCompletion,
   StepSelection,
+  UnitSystem,
 } from '../types/photogrammetry';
-import { DEFAULT_DENSE_CLOUD_OPTIONS } from '../types/photogrammetry';
+import { ProcessingOptionsModal } from './ProcessingOptionsModal';
 
 interface ProcessingBarProps {
   selectedSteps: StepSelection;
@@ -19,8 +21,11 @@ interface ProcessingBarProps {
   progressPct: number;
   statusDetail: string;
   gpuInfo: GPUInfo;
-  denseCloudOptions: DenseCloudOptions;
-  onChangeDenseCloudOptions: (next: DenseCloudOptions) => void;
+  processingOptions: AllProcessingOptions;
+  onChangeProcessingOptions: (next: AllProcessingOptions) => void;
+  contourSettings: ContourSettings;
+  onChangeContourSettings: (next: ContourSettings) => void;
+  unitSystem: UnitSystem;
   onStartProcessing: () => void;
   onStopProcessing: () => void;
 }
@@ -34,20 +39,20 @@ const STEP_META: Array<{
   {
     key: 'step1',
     num: '1',
-    title: 'Initial Point Matching',
-    subtitle: 'Keypoints, auto calibration & rolling shutter',
+    title: 'Initial Processing',
+    subtitle: 'Keypoints, matching, auto calibration & rematch',
   },
   {
     key: 'step2',
     num: '2',
-    title: 'Dense Point Cloud & Mesh',
-    subtitle: 'MVS densification, multi-view filtering & 3D DSM mesh',
+    title: 'Point Cloud and Mesh',
+    subtitle: 'Multi-resolution MVS densification, classification & 3D mesh',
   },
   {
     key: 'step3',
     num: '3',
-    title: 'Orthomosaic & Elevation',
-    subtitle: 'DSM, transparent GeoTIFF, JPG+JGW & contours',
+    title: 'DSM, Orthomosaic & Index',
+    subtitle: 'DSM filtering, true orthomosaic & contour lines',
   },
 ];
 
@@ -61,18 +66,17 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
   progressPct,
   statusDetail,
   gpuInfo,
-  denseCloudOptions,
-  onChangeDenseCloudOptions,
+  processingOptions,
+  onChangeProcessingOptions,
+  contourSettings,
+  onChangeContourSettings,
+  unitSystem,
   onStartProcessing,
   onStopProcessing,
 }) => {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const anySelected = selectedSteps.step1 || selectedSteps.step2 || selectedSteps.step3;
   const allSelected = selectedSteps.step1 && selectedSteps.step2 && selectedSteps.step3;
-
-  const updateOpt = <K extends keyof DenseCloudOptions>(key: K, val: DenseCloudOptions[K]) => {
-    onChangeDenseCloudOptions({ ...denseCloudOptions, [key]: val });
-  };
 
   return (
     <footer className="relative shrink-0 border-t border-white/10 bg-[#11161f] px-4 py-2.5">
@@ -148,8 +152,8 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
           <button
             type="button"
             disabled={isProcessing}
-            onClick={() => setOptionsOpen((v) => !v)}
-            title="Step 2 Point Cloud Densification & Noise Filtering Options"
+            onClick={() => setOptionsOpen(true)}
+            title="Configure Processing Options for Steps 1, 2, and 3"
             className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded text-xs font-medium whitespace-nowrap border transition-colors ${
               optionsOpen
                 ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
@@ -158,9 +162,8 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             Processing Options
-            <span className="font-mono text-[10px] text-slate-400 tabular-nums">
-              ({denseCloudOptions.minMatches}v · {denseCloudOptions.matchingWindow}×
-              {denseCloudOptions.matchingWindow})
+            <span className="font-mono text-[10px] text-slate-400 tabular-nums capitalize">
+              ({processingOptions.step2.pointDensity} · {processingOptions.step2.minMatches}v)
             </span>
           </button>
         </div>
@@ -197,170 +200,16 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
         </div>
       </div>
 
-      {/* Pix4Dmapper-style Step 2 Point Cloud Densification Options Modal */}
-      {optionsOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-          <div className="w-full max-w-lg rounded-lg border border-white/15 bg-[#121822] shadow-2xl text-slate-100">
-            <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-              <div>
-                <h2 className="text-sm font-semibold tracking-tight text-white">
-                  Step 2 — Point Cloud Densification Options
-                </h2>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Multi-view depth consistency, oriented patch matching, and 3D noise filtering
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setOptionsOpen(false)}
-                className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/5"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4 text-xs">
-              {/* Image Scale + Multiscale */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Image Scale
-                  </label>
-                  <select
-                    value={denseCloudOptions.imageScale}
-                    onChange={(e) =>
-                      updateOpt('imageScale', Number(e.target.value) as 1 | 0.5 | 0.25)
-                    }
-                    className="w-full rounded border border-white/15 bg-[#0b1018] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500 focus:outline-none"
-                  >
-                    <option value={1}>1 (Original — Slow, Highest Detail)</option>
-                    <option value={0.5}>1/2 (Half — Default)</option>
-                    <option value={0.25}>1/4 (Quarter — Fast, Smoother)</option>
-                  </select>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Multiscale Pyramid
-                  </label>
-                  <label className="flex items-center gap-2 rounded border border-white/10 bg-[#0b1018] px-2.5 py-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={denseCloudOptions.multiscale}
-                      onChange={(e) => updateOpt('multiscale', e.target.checked)}
-                      className="accent-amber-500"
-                    />
-                    <span className="text-slate-200">Coarse-to-fine matching</span>
-                  </label>
-                </div>
-              </div>
-
-              {/* Minimum Number of Matches (Pix4D Core Noise Control) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Minimum Number of Matches
-                  </label>
-                  <span className="font-mono text-[11px] text-amber-300 tabular-nums">
-                    {denseCloudOptions.minMatches} calibrated views
-                  </span>
-                </div>
-                <div className="grid grid-cols-5 gap-1.5">
-                  {([2, 3, 4, 5, 6] as const).map((cnt) => {
-                    const active = denseCloudOptions.minMatches === cnt;
-                    return (
-                      <button
-                        key={cnt}
-                        type="button"
-                        onClick={() => updateOpt('minMatches', cnt)}
-                        className={`py-1.5 rounded border font-mono text-xs tabular-nums transition-colors ${
-                          active
-                            ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                            : 'border-white/10 bg-[#0b1018] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {cnt}
-                        {cnt === 3 ? ' *' : ''}
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Every 3D point must be geometrically verified in at least this many overlapping
-                  images. Use <span className="text-slate-200 font-mono">3</span> (default) for
-                  standard surveys or <span className="text-slate-200 font-mono">4–5</span> to
-                  aggressively suppress floating noise.
-                </p>
-              </div>
-
-              {/* Matching Window Size & Noise Filtering */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Matching Window Size
-                  </label>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {([7, 9] as const).map((win) => (
-                      <button
-                        key={win}
-                        type="button"
-                        onClick={() => updateOpt('matchingWindow', win)}
-                        className={`py-1.5 px-2 rounded border text-xs font-mono transition-colors ${
-                          denseCloudOptions.matchingWindow === win
-                            ? 'border-amber-500 bg-amber-500/20 text-amber-200 font-semibold'
-                            : 'border-white/10 bg-[#0b1018] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {win}×{win} {win === 7 ? 'Nadir' : 'Oblique'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    3D Noise Filtering (SOR)
-                  </label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(['mild', 'standard', 'strict'] as const).map((lvl) => (
-                      <button
-                        key={lvl}
-                        type="button"
-                        onClick={() => updateOpt('noiseFiltering', lvl)}
-                        className={`py-1.5 px-2 rounded border text-xs capitalize transition-colors ${
-                          denseCloudOptions.noiseFiltering === lvl
-                            ? 'border-teal-400 bg-teal-500/20 text-teal-200 font-semibold'
-                            : 'border-white/10 bg-[#0b1018] text-slate-300 hover:border-white/25'
-                        }`}
-                      >
-                        {lvl}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between border-t border-white/10 px-4 py-3 bg-[#0d121a] rounded-b-lg">
-              <button
-                type="button"
-                onClick={() => onChangeDenseCloudOptions({ ...DEFAULT_DENSE_CLOUD_OPTIONS })}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded border border-white/10 text-xs text-slate-300 hover:text-white hover:border-white/25"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                Reset Defaults
-              </button>
-              <button
-                type="button"
-                onClick={() => setOptionsOpen(false)}
-                className="px-4 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <ProcessingOptionsModal
+        open={optionsOpen}
+        onClose={() => setOptionsOpen(false)}
+        options={processingOptions}
+        onChangeOptions={onChangeProcessingOptions}
+        contourSettings={contourSettings}
+        onChangeContourSettings={onChangeContourSettings}
+        unitSystem={unitSystem}
+      />
     </footer>
   );
 };
+

@@ -5,9 +5,15 @@ import type {
   GroundControlPoint,
   ProcessingTemplateId,
   RollingShutterState,
+  Step1Options,
+  Step3Options,
   TerrainDataset,
 } from '../../types/photogrammetry';
-import { DEFAULT_DENSE_CLOUD_OPTIONS } from '../../types/photogrammetry';
+import {
+  DEFAULT_DENSE_CLOUD_OPTIONS,
+  DEFAULT_STEP1_OPTIONS,
+  DEFAULT_STEP3_OPTIONS,
+} from '../../types/photogrammetry';
 import { wgs84ToLocal } from '../geospatial/crsDatabase';
 import {
   buildIntrinsicsFromCamera,
@@ -20,6 +26,7 @@ import {
   matchImagePairEpipolar,
   orthonormalizeMat3,
   projectPoint6DoF,
+  runGuidedEpipolarRematch,
   runLevenbergMarquardtBBA,
   so3Exp,
   so3Log,
@@ -277,11 +284,34 @@ export async function runStep1InitialSfM(
   camera: CameraIntrinsics,
   rollingShutter: RollingShutterState,
   template: ProcessingTemplateId,
-  callbacks: StepProgressCallbacks = {}
+  callbacks: StepProgressCallbacks = {},
+  step1OptionsInput: Step1Options = DEFAULT_STEP1_OPTIONS
 ): Promise<Step1SfMResult> {
   const { onProgress, isCancelled, pixelProvider } = callbacks;
-  const workMaxDim = template === 'rapid' ? 720 : template === '3d_models' ? 1020 : 880;
-  const maxKpsPerImg = template === 'rapid' ? 520 : template === '3d_models' ? 900 : 720;
+  const s1Opts: Step1Options = { ...DEFAULT_STEP1_OPTIONS, ...step1OptionsInput };
+
+  // Pix4Dmapper Keypoints Image Scale -> working resolution & target keypoints per image
+  const scaleDimMap: Record<number, number> = {
+    2: 1480,
+    1: 1200,
+    0.5: 840,
+    0.25: 560,
+  };
+  const baseWorkDim = scaleDimMap[s1Opts.keypointsImageScale] ?? 1200;
+  const workMaxDim = template === 'rapid' ? Math.min(baseWorkDim, 840) : baseWorkDim;
+
+  const autoKpMap: Record<number, number> = {
+    2: 4800,
+    1: 3200,
+    0.5: 1600,
+    0.25: 800,
+  };
+  const maxKpsPerImg =
+    s1Opts.targetedKeypointsMode === 'custom'
+      ? Math.max(400, Math.min(10000, Math.round(s1Opts.targetedKeypointsCount || 10000)))
+      : template === 'rapid'
+        ? Math.min(1400, autoKpMap[s1Opts.keypointsImageScale] ?? 1600)
+        : (autoKpMap[s1Opts.keypointsImageScale] ?? 3200);
 
   const images = inputImages.map((im) => ({ ...im }));
   const n = images.length;
@@ -314,16 +344,18 @@ export async function runStep1InitialSfM(
   const uncalCam: CameraIntrinsics = { ...camera, calibrated: false, r1: 0, r2: 0, r3: 0, t1: 0, t2: 0 };
   const sharedIntr: SolvedIntrinsics = buildIntrinsicsFromCamera(images[0], uncalCam);
 
-  // 1A + 1B: Decode images & extract multi-scale 72-D RootSIFT keypoints
+  // 1A + 1B: Decode images & extract multi-scale 72-D RootSIFT keypoints (full dense set for Rematch!)
   const buffers: Array<DecodedImageBuffer | null> = new Array(n).fill(null);
   const kpSets: KeypointSet[] = new Array(n);
+  // Subset of strongest keypoints (up to 900) for fast O(N^2) Pass 1 Essential-Matrix calibration
+  const calibKpSets: KeypointSet[] = new Array(n);
   let totalKeypoints = 0;
 
   for (let i = 0; i < n; i++) {
     if (isCancelled?.()) break;
     onProgress?.(
-      3 + (i / Math.max(1, n)) * 30,
-      `Step 1/3 — Extracting multi-scale RootSIFT keypoints ${i + 1}/${n} (${images[i].filename})...`
+      3 + (i / Math.max(1, n)) * 28,
+      `Step 1/3 — Extracting RootSIFT keypoints ${i + 1}/${n} (${images[i].filename}, scale ${s1Opts.keypointsImageScale}×)...`
     );
     const buf = await decodeDroneImagePixels(images[i], workMaxDim, pixelProvider);
     buffers[i] = buf;
@@ -332,8 +364,18 @@ export async function runStep1InitialSfM(
       kpSets[i] = set;
       images[i].keypointsCount = set.keypoints.length;
       totalKeypoints += set.keypoints.length;
+
+      // Top 850 keypoints (already score-sorted) for rapid Pass 1 initial matching
+      if (set.keypoints.length > 850) {
+        const subKps = set.keypoints.slice(0, 850);
+        calibKpSets[i] = { keypoints: subKps, descriptors: set.descriptors };
+      } else {
+        calibKpSets[i] = set;
+      }
     } else {
-      kpSets[i] = { keypoints: [], descriptors: new Float32Array(0) };
+      const empty = { keypoints: [], descriptors: new Float32Array(0) };
+      kpSets[i] = empty;
+      calibKpSets[i] = empty;
       images[i].keypointsCount = 0;
     }
     await yieldFrame();
@@ -353,7 +395,7 @@ export async function runStep1InitialSfM(
     };
   }
 
-  // 1C: Discover candidate overlapping image pairs (GPS spatial proximity + strip sequence)
+  // 1C: Discover candidate overlapping image pairs honoring Pix4D Matching Image Pairs mode
   const candidatePairs: Array<[number, number]> = [];
   const pairSet = new Set<string>();
   const addPair = (i: number, j: number) => {
@@ -368,44 +410,57 @@ export async function runStep1InitialSfM(
   };
 
   const tanMax = Math.max(1 / (2 * sharedIntr.fx), 1 / (2 * sharedIntr.fy));
-  for (let i = 0; i < n; i++) {
-    if (hasRealGpsLayout) {
-      const aglI = Math.max(15, images[i].relativeAltitudeM ?? images[i].localY);
-      const radI = aglI * tanMax * 2.25;
-      const neighbors: Array<{ j: number; dist: number }> = [];
-      for (let j = 0; j < n; j++) {
-        if (i === j) continue;
-        const dist = Math.hypot(
-          images[j].localX - images[i].localX,
-          images[j].localZ - images[i].localZ
-        );
-        if (dist < radI * 1.45) {
-          neighbors.push({ j, dist });
-        }
-      }
-      neighbors.sort((a, b) => a.dist - b.dist);
-      for (let k = 0; k < Math.min(8, neighbors.length); k++) {
-        addPair(i, neighbors[k].j);
+  if (s1Opts.matchingPairsMode === 'exhaustive') {
+    const maxPairs = 650;
+    for (let i = 0; i < n && candidatePairs.length < maxPairs; i++) {
+      for (let j = i + 1; j < n && candidatePairs.length < maxPairs; j++) {
+        addPair(i, j);
       }
     }
-    for (let d = 1; d <= Math.min(3, n - 1); d++) {
-      if (i + d < n) addPair(i, i + d);
+  } else {
+    const maxSpatialNbrs = s1Opts.matchingPairsMode === 'free_flight' ? 14 : 9;
+    const seqSpan = s1Opts.matchingPairsMode === 'free_flight' ? 5 : 3;
+    const radiusMult = s1Opts.matchingPairsMode === 'free_flight' ? 1.85 : 1.5;
+
+    for (let i = 0; i < n; i++) {
+      if (hasRealGpsLayout) {
+        const aglI = Math.max(15, images[i].relativeAltitudeM ?? images[i].localY);
+        const radI = aglI * tanMax * 2.25;
+        const neighbors: Array<{ j: number; dist: number }> = [];
+        for (let j = 0; j < n; j++) {
+          if (i === j) continue;
+          const dist = Math.hypot(
+            images[j].localX - images[i].localX,
+            images[j].localZ - images[i].localZ
+          );
+          if (dist < radI * radiusMult) {
+            neighbors.push({ j, dist });
+          }
+        }
+        neighbors.sort((a, b) => a.dist - b.dist);
+        for (let k = 0; k < Math.min(maxSpatialNbrs, neighbors.length); k++) {
+          addPair(i, neighbors[k].j);
+        }
+      }
+      for (let d = 1; d <= Math.min(seqSpan, n - 1); d++) {
+        if (i + d < n) addPair(i, i + d);
+      }
     }
   }
 
-  // 1D: RootSIFT Matching + Normalized 8-Point Essential Matrix RANSAC Verification
+  // 1D: Pass 1 RootSIFT Matching + Normalized 8-Point Essential Matrix RANSAC Verification
   const verifiedMatches: EpipolarMatchResult[] = [];
   for (let p = 0; p < candidatePairs.length; p++) {
     if (isCancelled?.()) break;
     const [i, j] = candidatePairs[p];
     if (p % 2 === 0) {
       onProgress?.(
-        34 + (p / Math.max(1, candidatePairs.length)) * 28,
+        31 + (p / Math.max(1, candidatePairs.length)) * 24,
         `Step 1/3 — Essential-Matrix RANSAC matching pair ${p + 1}/${candidatePairs.length} (${verifiedMatches.length} verified pairs)...`
       );
       await yieldFrame();
     }
-    const match = matchImagePairEpipolar(i, j, kpSets[i], kpSets[j], sharedIntr, sharedIntr);
+    const match = matchImagePairEpipolar(i, j, calibKpSets[i], calibKpSets[j], sharedIntr, sharedIntr);
     if (match) {
       verifiedMatches.push(match);
     }
@@ -797,10 +852,25 @@ export async function runStep1InitialSfM(
     }
   };
 
-  if (tracks.length >= 10) {
+  const gpsWeightScale =
+    s1Opts.calibrationMethod === 'accurate_geo'
+      ? 6.0
+      : s1Opts.calibrationMethod === 'alternative'
+        ? 1.4
+        : 1.0;
+  const intrPriorScale =
+    s1Opts.internalParamsOpt === 'all_prior'
+      ? 4.0
+      : s1Opts.internalParamsOpt === 'leading'
+        ? 2.2
+        : 1.0;
+  const allowIntrOpt =
+    s1Opts.internalParamsOpt !== 'none' && n >= 4 && tracks.length >= 40;
+
+  if (tracks.length >= 10 && s1Opts.externalParamsOpt !== 'none') {
     // Stage A: Settle 6-DoF camera poses + 3D tie points with Huber robust kernel
     onProgress?.(
-      80,
+      70,
       `Step 1/3 — Bundle Block Adjustment (Stage 1/3: 6-DoF poses & ${tracks.length.toLocaleString()} tie points)...`
     );
     await yieldFrame();
@@ -815,12 +885,14 @@ export async function runStep1InitialSfM(
       optimizeIntrinsics: false,
       iterations: 10,
       huberDeltaPx: 3.0,
+      gpsWeightScale,
+      intrinsicsPriorScale: intrPriorScale,
     });
     pruneOutlierObservations(14.0);
 
     // Stage B: Jointly calibrate shared Brown-Conrady intrinsics (fx, cx, cy, k1, k2) + 6-DoF poses + 3D points
     onProgress?.(
-      88,
+      77,
       'Step 1/3 — Bundle Block Adjustment (Stage 2/3: camera self-calibration fx, cx, cy, R1, R2)...'
     );
     await yieldFrame();
@@ -832,15 +904,17 @@ export async function runStep1InitialSfM(
       tracks,
       gcpConstraints,
       hasRealGpsLayout,
-      optimizeIntrinsics: n >= 4 && tracks.length >= 40,
+      optimizeIntrinsics: allowIntrOpt,
       iterations: 12,
       huberDeltaPx: 2.0,
+      gpsWeightScale,
+      intrinsicsPriorScale: intrPriorScale,
     });
     pruneOutlierObservations(3.5);
 
     // Stage C: Final sub-pixel polish
     onProgress?.(
-      94,
+      83,
       'Step 1/3 — Bundle Block Adjustment (Stage 3/3: final sub-pixel refinement)...'
     );
     await yieldFrame();
@@ -852,11 +926,227 @@ export async function runStep1InitialSfM(
       tracks,
       gcpConstraints,
       hasRealGpsLayout,
-      optimizeIntrinsics: n >= 4 && tracks.length >= 40,
+      optimizeIntrinsics: allowIntrOpt,
       iterations: 10,
       huberDeltaPx: 1.5,
+      gpsWeightScale,
+      intrinsicsPriorScale: intrPriorScale,
     });
     pruneOutlierObservations(2.4);
+  }
+
+  // 1H: Pix4Dmapper Rematch Pass — Epipolar-Guided Dense Automatic Tie-Point Expansion!
+  // Uses exact calibrated 6-DoF cameras + solved Brown-Conrady lens model to match ALL remaining
+  // keypoints across overlapping pairs in O(N) time (multiplies Step 1 tie points by 5x-15x!)
+  const shouldRematch =
+    s1Opts.rematch !== 'disabled' &&
+    verifiedMatches.length > 0 &&
+    tracks.some((t) => t.active);
+
+  if (shouldRematch) {
+    onProgress?.(
+      87,
+      `Step 1/3 — Rematch: epipolar-guided tie-point expansion across ${totalKeypoints.toLocaleString()} keypoints...`
+    );
+    await yieldFrame();
+
+    // Compute robust terrain vertical bracket from BBA-solved tracks
+    const bbaYs = tracks
+      .filter((t) => t.active && t.reprojPx <= 3.0)
+      .map((t) => t.y)
+      .sort((a, b) => a - b);
+    const medBbaY = bbaYs.length > 0 ? bbaYs[Math.floor(bbaYs.length / 2)] : 0;
+    const p5BbaY = bbaYs.length > 4 ? bbaYs[Math.floor(bbaYs.length * 0.05)] : medBbaY - 12;
+    const p95BbaY =
+      bbaYs.length > 4
+        ? bbaYs[Math.min(bbaYs.length - 1, Math.floor(bbaYs.length * 0.95))]
+        : medBbaY + 12;
+    const bracketPad = Math.max(12, (p95BbaY - p5BbaY) * 0.65);
+    const remMinY = p5BbaY - bracketPad;
+    const remMaxY = p95BbaY + bracketPad;
+
+    // Build conflict-free Union-Find across FULL keypoint sets using guided epipolar matches
+    const remParent = new Int32Array(totalNodes);
+    const nodeImg = new Int32Array(totalNodes);
+    const compImgs: Array<number[] | null> = new Array(totalNodes).fill(null);
+    for (let i = 0; i < n; i++) {
+      const base = imgOffset[i];
+      const len = kpSets[i].keypoints.length;
+      for (let k = 0; k < len; k++) {
+        const node = base + k;
+        remParent[node] = node;
+        nodeImg[node] = i;
+      }
+    }
+    const remFind = (x: number): number => {
+      let r = x;
+      while (remParent[r] !== r) r = remParent[r];
+      while (remParent[x] !== r) {
+        const nxt = remParent[x];
+        remParent[x] = r;
+        x = nxt;
+      }
+      return r;
+    };
+    const remUniteSafe = (a: number, b: number) => {
+      const ra = remFind(a);
+      const rb = remFind(b);
+      if (ra === rb) return;
+      const imgsA = compImgs[ra];
+      const imgsB = compImgs[rb];
+      if (!imgsA && !imgsB) {
+        if (nodeImg[ra] === nodeImg[rb]) return;
+        remParent[ra] = rb;
+        compImgs[rb] = [nodeImg[rb], nodeImg[ra]];
+        return;
+      }
+      if (!imgsA && imgsB) {
+        const ia = nodeImg[ra];
+        for (let k = 0; k < imgsB.length; k++) {
+          if (imgsB[k] === ia) return;
+        }
+        remParent[ra] = rb;
+        imgsB.push(ia);
+        return;
+      }
+      if (imgsA && !imgsB) {
+        const ib = nodeImg[rb];
+        for (let k = 0; k < imgsA.length; k++) {
+          if (imgsA[k] === ib) return;
+        }
+        remParent[rb] = ra;
+        imgsA.push(ib);
+        return;
+      }
+      // Both components have multiple images — reject only if they share any image
+      const listA = imgsA!;
+      const listB = imgsB!;
+      for (let ka = 0; ka < listA.length; ka++) {
+        const ia = listA[ka];
+        for (let kb = 0; kb < listB.length; kb++) {
+          if (ia === listB[kb]) return;
+        }
+      }
+      // Merge smaller into larger
+      if (listA.length <= listB.length) {
+        remParent[ra] = rb;
+        for (let ka = 0; ka < listA.length; ka++) listB.push(listA[ka]);
+        compImgs[ra] = null;
+      } else {
+        remParent[rb] = ra;
+        for (let kb = 0; kb < listB.length; kb++) listA.push(listB[kb]);
+        compImgs[rb] = null;
+      }
+    };
+
+    // Seed with existing verified matches first (highest confidence)
+    for (const m of verifiedMatches) {
+      if (!calibratedFlags[m.i] || !calibratedFlags[m.j]) continue;
+      for (const pair of m.inliers) {
+        remUniteSafe(imgOffset[m.i] + pair.ki, imgOffset[m.j] + pair.kj);
+      }
+    }
+
+    // Run fast O(N) guided epipolar matching across all candidate pairs of calibrated cameras
+    const rematchPairs = candidatePairs.filter(
+      ([i, j]) => calibratedFlags[i] && calibratedFlags[j]
+    );
+    for (let p = 0; p < rematchPairs.length; p++) {
+      if (isCancelled?.()) break;
+      if (p % 6 === 0) {
+        onProgress?.(
+          87 + (p / Math.max(1, rematchPairs.length)) * 8,
+          `Step 1/3 — Rematch guided pair ${p + 1}/${rematchPairs.length}...`
+        );
+        await yieldFrame();
+      }
+      const [i, j] = rematchPairs[p];
+      const guided = runGuidedEpipolarRematch(
+        kpSets[i],
+        kpSets[j],
+        poses[i],
+        poses[j],
+        sharedIntr,
+        remMinY,
+        remMaxY,
+        2.8
+      );
+      for (let q = 0; q < guided.length; q++) {
+        remUniteSafe(imgOffset[i] + guided[q].ki, imgOffset[j] + guided[q].kj);
+      }
+    }
+
+    // Group conflict-free guided tracks & triangulate with solved 6-DoF cameras + intrinsics
+    const remTrackMap = new Map<number, Array<{ imgIdx: number; kpIdx: number }>>();
+    for (let i = 0; i < n; i++) {
+      if (!calibratedFlags[i]) continue;
+      const len = kpSets[i].keypoints.length;
+      for (let k = 0; k < len; k++) {
+        const node = imgOffset[i] + k;
+        const root = remFind(node);
+        const list = remTrackMap.get(root);
+        if (list) list.push({ imgIdx: i, kpIdx: k });
+        else remTrackMap.set(root, [{ imgIdx: i, kpIdx: k }]);
+      }
+    }
+
+    const remTracks: BATrack[] = [];
+    for (const obsList of remTrackMap.values()) {
+      if (obsList.length < 2) continue;
+      const seenImg = new Set<number>();
+      let conflict = false;
+      for (const o of obsList) {
+        if (seenImg.has(o.imgIdx)) {
+          conflict = true;
+          break;
+        }
+        seenImg.add(o.imgIdx);
+      }
+      if (conflict) continue;
+
+      const tri = triangulateTrack6DoF(
+        obsList.map((o) => ({
+          pose: poses[o.imgIdx],
+          intr: sharedIntr,
+          u: kpSets[o.imgIdx].keypoints[o.kpIdx].u,
+          v: kpSets[o.imgIdx].keypoints[o.kpIdx].v,
+        })),
+        medBbaY
+      );
+      if (!tri || tri.meanReprojPx > 2.1 || tri.y < remMinY || tri.y > remMaxY) continue;
+
+      let rSum = 0, gSum = 0, bSum = 0, cCount = 0;
+      for (const o of obsList) {
+        const buf = buffers[o.imgIdx];
+        if (!buf) continue;
+        const kp = kpSets[o.imgIdx].keypoints[o.kpIdx];
+        const [rr, gg, bb] = sampleRgbBilinear(buf, kp.x, kp.y);
+        rSum += rr; gSum += gg; bSum += bb;
+        cCount++;
+      }
+
+      remTracks.push({
+        x: tri.x,
+        y: tri.y,
+        z: tri.z,
+        r: cCount > 0 ? Math.round(rSum / cCount) : 185,
+        g: cCount > 0 ? Math.round(gSum / cCount) : 175,
+        b: cCount > 0 ? Math.round(bSum / cCount) : 155,
+        reprojPx: tri.meanReprojPx,
+        active: true,
+        obs: obsList.map((o) => ({
+          imgIdx: o.imgIdx,
+          u: kpSets[o.imgIdx].keypoints[o.kpIdx].u,
+          v: kpSets[o.imgIdx].keypoints[o.kpIdx].v,
+          active: true,
+        })),
+      });
+    }
+
+    if (remTracks.length > tracks.filter((t) => t.active && t.reprojPx <= 2.6).length) {
+      tracks.length = 0;
+      for (let k = 0; k < remTracks.length; k++) tracks.push(remTracks[k]);
+    }
   }
 
   // Write calibrated 6-DoF poses back to DroneImage array
@@ -1515,21 +1805,33 @@ export async function runStep2DenseMVS(
             sorMinM: 0.45,
           };
 
-  const baseMaxDim = opts.imageScale === 1 ? 760 : opts.imageScale === 0.25 ? 360 : 540;
-  const mvsMaxDim =
-    template === 'rapid'
-      ? Math.min(baseMaxDim, 400)
-      : template === '3d_models'
-        ? Math.round(baseMaxDim * 1.15)
-        : baseMaxDim;
-  const targetDensePts =
+  // Scale working image resolution according to Pix4Dmapper Image Scale (1, 1/2, 1/4, 1/8)
+  const scaleMaxDim =
     opts.imageScale === 1
-      ? 75000
-      : opts.imageScale === 0.25
-        ? 24000
-        : template === '3d_models'
-          ? 65000
-          : 48000;
+      ? 1600
+      : opts.imageScale === 0.5
+        ? 960
+        : opts.imageScale === 0.25
+          ? 560
+          : 340;
+  const mvsMaxDim =
+    template === '3d_models' && opts.imageScale <= 0.5
+      ? Math.round(scaleMaxDim * 1.15)
+      : scaleMaxDim;
+
+  // Base PatchMatch depth-map stride & Stage 2C sub-pixel densification stride per Point Density setting
+  const baseStride =
+    opts.pointDensity === 'high'
+      ? 4
+      : opts.pointDensity === 'low'
+        ? 8
+        : 6;
+  const denseStride =
+    opts.pointDensity === 'high'
+      ? 1
+      : opts.pointDensity === 'low'
+        ? 3
+        : 2;
 
   const halfW = opts.matchingWindow === 9 ? 4 : 3;
   const winSize = halfW * 2 + 1;
@@ -1561,7 +1863,7 @@ export async function runStep2DenseMVS(
   for (let i = 0; i < n; i++) {
     if (isCancelled?.()) return step1Terrain;
     onProgress?.(
-      3 + (i / n) * 14,
+      3 + (i / n) * 12,
       `Step 2/3 — Undistorting & building ${opts.multiscale ? 'multiscale ' : ''}stereo pyramid ${i + 1}/${n} (${workImages[i].filename})...`
     );
     const rawBuf = await decodeDroneImagePixels(workImages[i], mvsMaxDim, pixelProvider);
@@ -1574,8 +1876,11 @@ export async function runStep2DenseMVS(
   }
 
   // Build robust elevation prior from clean Step 1 tie points + 3D GCPs (uses local K-NN median so outliers cannot drag prior!)
+  // Subsample evenly if Step 1 Rematch produced tens of thousands of tie points so K-NN stays < 0.05ms
   const priorPts: Array<{ x: number; y: number; z: number }> = [];
-  for (let i = 0; i < step1Terrain.tiePointCount; i++) {
+  const tpCount = step1Terrain.tiePointCount;
+  const tpStep = tpCount > 1800 ? Math.ceil(tpCount / 1800) : 1;
+  for (let i = 0; i < tpCount; i += tpStep) {
     priorPts.push({
       x: step1Terrain.tiePointPositions[i * 3],
       y: step1Terrain.tiePointPositions[i * 3 + 1],
@@ -1623,7 +1928,6 @@ export async function runStep2DenseMVS(
       }
     }
 
-    // Return local median of K nearest tie points (completely immune to isolated stray tie points!)
     const arr = Array.from(knnY.subarray(0, filled)).sort((a, b) => a - b);
     return arr[Math.floor(arr.length / 2)];
   };
@@ -1667,7 +1971,6 @@ export async function runStep2DenseMVS(
   }
 
   // Stage 2A + 2B: Per-View Multiscale 6-DoF Depth Sweep + PatchMatch Spatial Propagation + 2D Speckle Filter
-  const ptsPerImgTarget = Math.max(1400, Math.ceil((targetDensePts * 1.6) / Math.max(1, n)));
   const depthMaps: Array<ViewDepthMap | null> = new Array(n).fill(null);
 
   const refPatchFine = new Float32Array(patchLen);
@@ -1687,16 +1990,22 @@ export async function runStep2DenseMVS(
     const stereoNbrs = stereoNeighborsPerView[i];
 
     onProgress?.(
-      18 + (i / n) * 46,
-      `Step 2/3 — 6-DoF PatchMatch MVS view ${i + 1}/${n} (${winSize}×${winSize} window, ${stereoNbrs.length} overlap views)...`
+      16 + (i / n) * 44,
+      `Step 2/3 — 6-DoF PatchMatch MVS view ${i + 1}/${n} (${opts.pointDensity} density, ${winSize}×${winSize} window)...`
     );
     await yieldFrame();
 
     const w = bufI.width;
     const h = bufI.height;
     const margin = Math.max(10, halfW + 4);
+    // Keep per-view PatchMatch base grid responsive while scaling cleanly with imageScale & pointDensity
+    const maxBaseNodes =
+      opts.pointDensity === 'high' ? 36000 : opts.pointDensity === 'low' ? 9500 : 18500;
     const usablePixels = Math.max(1, (w - 2 * margin) * (h - 2 * margin));
-    const stride = Math.max(2, Math.round(Math.sqrt(usablePixels / ptsPerImgTarget)));
+    const stride = Math.max(
+      baseStride,
+      Math.ceil(Math.sqrt(usablePixels / maxBaseNodes))
+    );
 
     const mapW = Math.max(1, Math.floor((w - 1 - margin - margin) / stride) + 1);
     const mapH = Math.max(1, Math.floor((h - 1 - margin - margin) / stride) + 1);
@@ -1865,7 +2174,6 @@ export async function runStep2DenseMVS(
     const reqNbrAgree = Math.max(1, effectiveMinMatches - 1);
 
     const extractFineRef = (px: number, py: number): { meanR: number; normR: number } | null => {
-      // Skip undistortion border pixels (alpha === 0)
       if (bufI.rgba[(py * w + px) * 4 + 3] < 200) return null;
       let sumR = 0;
       let pIdx = 0;
@@ -2051,8 +2359,7 @@ export async function runStep2DenseMVS(
       }
     }
 
-    // Stage 2A-3: PatchMatch Checkerboard Spatial Propagation & Local Perturbation (Pix4D/COLMAP refinement)
-    // Propagates crisp neighboring surface depths across pixels and refines +/-0.3m without blurring real edges!
+    // Stage 2A-3: PatchMatch Checkerboard Spatial Propagation & Local Perturbation
     const propCandidates = new Float32Array(6);
     for (let pmPass = 0; pmPass < 2; pmPass++) {
       const parity = pmPass & 1;
@@ -2147,10 +2454,11 @@ export async function runStep2DenseMVS(
     };
   }
 
-  // Stage 2C: Multi-view 6-DoF geometric depth-map consistency fusion + fine 3D voxel deduplication
+  // Stage 2C: High-Density Multi-Resolution Sub-Pixel Multi-View Geometric Fusion
+  // Uses zero-GC flat TypedArrays + 47-bit packed integer voxel keys to scale smoothly to 2,000,000+ clean points!
   onProgress?.(
-    68,
-    `Step 2/3 — Enforcing ${effectiveMinMatches}-view geometric depth consistency & fusing point cloud...`
+    62,
+    `Step 2/3 — Sub-pixel ${effectiveMinMatches}-view geometric fusion (${opts.pointDensity} density)...`
   );
   await yieldFrame();
 
@@ -2160,6 +2468,29 @@ export async function runStep2DenseMVS(
     const gx0 = Math.floor(fx);
     const gy0 = Math.floor(fy);
     if (gx0 < -1 || gy0 < -1 || gx0 >= dm.mapW || gy0 >= dm.mapH) return NaN;
+
+    // Fast bilinear interpolation inside valid smooth quad first
+    if (gx0 >= 0 && gy0 >= 0 && gx0 < dm.mapW - 1 && gy0 < dm.mapH - 1) {
+      const idx00 = gy0 * dm.mapW + gx0;
+      const y00 = dm.depthY[idx00];
+      const y10 = dm.depthY[idx00 + 1];
+      const y01 = dm.depthY[idx00 + dm.mapW];
+      const y11 = dm.depthY[idx00 + dm.mapW + 1];
+      if (
+        !Number.isNaN(y00) &&
+        !Number.isNaN(y10) &&
+        !Number.isNaN(y01) &&
+        !Number.isNaN(y11)
+      ) {
+        const yMin = Math.min(y00, y10, y01, y11);
+        const yMax = Math.max(y00, y10, y01, y11);
+        if (yMax - yMin <= 1.2) {
+          const tx = fx - gx0;
+          const ty = fy - gy0;
+          return (y00 * (1 - tx) + y10 * tx) * (1 - ty) + (y01 * (1 - tx) + y11 * tx) * ty;
+        }
+      }
+    }
 
     let bestY = NaN;
     let bestDiff = Infinity;
@@ -2181,35 +2512,219 @@ export async function runStep2DenseMVS(
     return bestY;
   };
 
-  const voxelSizeM = Math.max(
-    0.16,
-    (step1Terrain.gsdCmPx / 100) * (opts.imageScale === 1 ? 2.2 : 3.2)
-  );
+  // Pix4D-scale fine 3D voxel size based on GSD, pointDensity, and imageScale
+  const gsdM = Math.max(0.01, step1Terrain.gsdCmPx / 100);
+  const scaleFactor =
+    opts.imageScale === 1 ? 0.85 : opts.imageScale === 0.5 ? 1.0 : opts.imageScale === 0.25 ? 1.45 : 2.1;
+  const voxelSizeM =
+    opts.pointDensity === 'high'
+      ? Math.max(0.025, gsdM * 1.05 * scaleFactor)
+      : opts.pointDensity === 'low'
+        ? Math.max(0.14, gsdM * 3.4 * scaleFactor)
+        : Math.max(0.055, gsdM * 1.9 * scaleFactor);
   const invVoxel = 1 / voxelSizeM;
 
-  const runGeometricFusion = (requiredViews: number) => {
-    const voxelMap = new Map<
-      string,
-      { x: number; y: number; z: number; r: number; g: number; b: number; w: number }
-    >();
+  // Unlimited Slabbed Point Cloud (1M points per slab = ~17 MB/slab, ZERO artificial point cap!)
+  const SLAB_SHIFT = 20;
+  const SLAB_SIZE = 1 << SLAB_SHIFT; // 1,048,576 points per slab
+  const SLAB_MASK = SLAB_SIZE - 1;
+
+  interface PointSlab {
+    x: Float32Array;
+    y: Float32Array;
+    z: Float32Array;
+    r: Uint8Array;
+    g: Uint8Array;
+    b: Uint8Array;
+    w: Uint16Array;
+  }
+
+  interface SlabPointCloud {
+    count: number;
+    slabs: Array<PointSlab | null>;
+  }
+
+  // Zero-GC Open-Addressing TypedArray Hash Table for 51-bit integer voxel keys.
+  // Bypasses V8's JS Map 16.77M (2^24) hard entry limit and uses 3x less RAM so large flights
+  // can seamlessly accumulate 20M, 50M, or 100M+ dense 3D points!
+  const createVoxelHashTable = (initialPowerOf2: number) => {
+    let cap = 1 << Math.max(16, Math.min(27, initialPowerOf2));
+    let mask = cap - 1;
+    let keys = new Float64Array(cap); // 0 = empty slot; valid keys are >= 1
+    let vals = new Int32Array(cap);
+    let size = 0;
+    let oomReached = false;
+
+    const hashSlot = (key: number, m: number): number => {
+      const hi = Math.floor(key / 4294967296);
+      const lo = (key - hi * 4294967296) >>> 0;
+      let h = Math.imul(lo ^ Math.imul(hi, 0x9e3779b1), 0x85ebca6b);
+      h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+      return (h ^ (h >>> 16)) & m;
+    };
+
+    const rehash = (): boolean => {
+      if (oomReached || cap >= 268_435_456) {
+        oomReached = true;
+        return false;
+      }
+      const nextCap = cap * 2;
+      const nextMask = nextCap - 1;
+      try {
+        const nextKeys = new Float64Array(nextCap);
+        const nextVals = new Int32Array(nextCap);
+        for (let i = 0; i < cap; i++) {
+          const k = keys[i];
+          if (k === 0) continue;
+          let slot = hashSlot(k, nextMask);
+          while (nextKeys[slot] !== 0) {
+            slot = (slot + 1) & nextMask;
+          }
+          nextKeys[slot] = k;
+          nextVals[slot] = vals[i];
+        }
+        keys = nextKeys;
+        vals = nextVals;
+        cap = nextCap;
+        mask = nextMask;
+        return true;
+      } catch {
+        oomReached = true;
+        return false;
+      }
+    };
+
+    return {
+      get(key: number): number {
+        let slot = hashSlot(key, mask);
+        while (true) {
+          const k = keys[slot];
+          if (k === 0) return -1;
+          if (k === key) return vals[slot];
+          slot = (slot + 1) & mask;
+        }
+      },
+      set(key: number, val: number): boolean {
+        if (size * 10 >= cap * 6) {
+          if (!rehash()) return false;
+        }
+        let slot = hashSlot(key, mask);
+        while (true) {
+          const k = keys[slot];
+          if (k === 0) {
+            keys[slot] = key;
+            vals[slot] = val;
+            size++;
+            return true;
+          }
+          if (k === key) {
+            vals[slot] = val;
+            return true;
+          }
+          slot = (slot + 1) & mask;
+        }
+      },
+      release() {
+        keys = new Float64Array(0);
+        vals = new Int32Array(0);
+        size = 0;
+      },
+    };
+  };
+
+  const allocSlab = (): PointSlab | null => {
+    try {
+      return {
+        x: new Float32Array(SLAB_SIZE),
+        y: new Float32Array(SLAB_SIZE),
+        z: new Float32Array(SLAB_SIZE),
+        r: new Uint8Array(SLAB_SIZE),
+        g: new Uint8Array(SLAB_SIZE),
+        b: new Uint8Array(SLAB_SIZE),
+        w: new Uint16Array(SLAB_SIZE),
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const runGeometricFusion = async (requiredViews: number): Promise<SlabPointCloud> => {
+    const slabs: Array<PointSlab | null> = [];
+    const firstSlab = allocSlab();
+    if (firstSlab) slabs.push(firstSlab);
+    let count = 0;
+    let slabOom = !firstSlab;
+
+    const estVoxels = Math.max(65536, n * (opts.pointDensity === 'high' ? 80000 : 25000));
+    const initPow = Math.min(24, Math.ceil(Math.log2(estVoxels * 1.7)));
+    const voxelIndex = createVoxelHashTable(initPow);
 
     for (let i = 0; i < n; i++) {
+      if (isCancelled?.()) break;
       const dmI = depthMaps[i];
       const bufI = buffers[i];
       if (!dmI || !bufI) continue;
+
+      onProgress?.(
+        62 + (i / n) * 20,
+        `Step 2/3 — Multi-view densification view ${i + 1}/${n} (${count.toLocaleString()} fused points)...`
+      );
+      await yieldFrame();
+
       const poseI = poses[i];
       const intrI = undistIntrs[i];
       const aglI = Math.max(12, poseI.cy);
       const geoTol = Math.max(filterProfile.geoTolMin, aglI * filterProfile.geoTolFactor);
+      const quadJumpTol = Math.max(0.55, aglI * 0.018);
       const stereoNbrs = stereoNeighborsPerView[i];
+      const maxX = dmI.margin + (dmI.mapW - 1) * dmI.stride;
+      const maxY = dmI.margin + (dmI.mapH - 1) * dmI.stride;
+      const dmStride = dmI.stride;
+      const invDmStride = 1 / dmStride;
+      const mapW = dmI.mapW;
+      const mapH = dmI.mapH;
+      const depthArr = dmI.depthY;
 
-      for (let gy = 0; gy < dmI.mapH; gy++) {
-        const py = dmI.margin + gy * dmI.stride;
-        for (let gx = 0; gx < dmI.mapW; gx++) {
-          const yI = dmI.depthY[gy * dmI.mapW + gx];
+      for (let py = dmI.margin; py <= maxY; py += denseStride) {
+        const fy = (py - dmI.margin) * invDmStride;
+        const gy0 = Math.floor(fy);
+        const ty = fy - gy0;
+        const rowOff = py * dmI.imgW;
+
+        for (let px = dmI.margin; px <= maxX; px += denseStride) {
+          const pixOff = (rowOff + px) * 4;
+          if (bufI.rgba[pixOff + 3] < 200) continue;
+
+          const fx = (px - dmI.margin) * invDmStride;
+          const gx0 = Math.floor(fx);
+          const tx = fx - gx0;
+
+          let yI = NaN;
+          if (tx === 0 && ty === 0 && gx0 < mapW && gy0 < mapH) {
+            yI = depthArr[gy0 * mapW + gx0];
+          } else if (gx0 >= 0 && gy0 >= 0 && gx0 < mapW - 1 && gy0 < mapH - 1) {
+            const idx00 = gy0 * mapW + gx0;
+            const y00 = depthArr[idx00];
+            const y10 = depthArr[idx00 + 1];
+            const y01 = depthArr[idx00 + mapW];
+            const y11 = depthArr[idx00 + mapW + 1];
+            if (
+              !Number.isNaN(y00) &&
+              !Number.isNaN(y10) &&
+              !Number.isNaN(y01) &&
+              !Number.isNaN(y11)
+            ) {
+              const qMin = Math.min(y00, y10, y01, y11);
+              const qMax = Math.max(y00, y10, y01, y11);
+              // Never interpolate across building roofs or depth discontinuities!
+              if (qMax - qMin <= quadJumpTol) {
+                yI = (y00 * (1 - tx) + y10 * tx) * (1 - ty) + (y01 * (1 - tx) + y11 * tx) * ty;
+              }
+            }
+          }
+
           if (Number.isNaN(yI)) continue;
 
-          const px = dmI.margin + gx * dmI.stride;
           const hit = intersectUndistortedRayWithPlane(
             px,
             py,
@@ -2221,7 +2736,6 @@ export async function runStep2DenseMVS(
           );
           if (!hit) continue;
 
-          const pixOff = (py * dmI.imgW + px) * 4;
           const r0 = bufI.rgba[pixOff];
           const g0 = bufI.rgba[pixOff + 1];
           const b0 = bufI.rgba[pixOff + 2];
@@ -2252,11 +2766,12 @@ export async function runStep2DenseMVS(
               const yJ = sampleViewDepth(dmJ, proj.u, proj.v, yI);
               if (Number.isNaN(yJ) || Math.abs(yJ - yI) > geoTol) continue;
 
-              const [rj, gj, bj] = sampleRgbBilinear(
-                bufJ,
-                proj.u * (bufJ.width - 1),
-                proj.v * (bufJ.height - 1)
-              );
+              const sx = Math.round(proj.u * (bufJ.width - 1));
+              const sy = Math.round(proj.v * (bufJ.height - 1));
+              const jOff = (sy * bufJ.width + sx) * 4;
+              const rj = bufJ.rgba[jOff];
+              const gj = bufJ.rgba[jOff + 1];
+              const bj = bufJ.rgba[jOff + 2];
               const colorDist = (Math.abs(r0 - rj) + Math.abs(g0 - gj) + Math.abs(b0 - bj)) / 3;
               if (colorDist > filterProfile.rgbDiffThresh * 1.45) continue;
 
@@ -2286,97 +2801,158 @@ export async function runStep2DenseMVS(
           const fusedG = gSum / agreeViews;
           const fusedB = bSum / agreeViews;
 
+          // 51-bit exact integer voxel key (18b X + 15b Y + 18b Z + 1 -> covers ±3.9km at 3cm with zero collisions)
           const vx = Math.round(fusedHit.wx * invVoxel);
           const vy = Math.round(fusedY * invVoxel);
           const vz = Math.round(fusedHit.wz * invVoxel);
-          const key = `${vx},${vy},${vz}`;
-          const existing = voxelMap.get(key);
-          if (existing) {
-            existing.x += fusedHit.wx * agreeViews;
-            existing.y += fusedY * agreeViews;
-            existing.z += fusedHit.wz * agreeViews;
-            existing.r += fusedR * agreeViews;
-            existing.g += fusedG * agreeViews;
-            existing.b += fusedB * agreeViews;
-            existing.w += agreeViews;
-          } else {
-            voxelMap.set(key, {
-              x: fusedHit.wx * agreeViews,
-              y: fusedY * agreeViews,
-              z: fusedHit.wz * agreeViews,
-              r: fusedR * agreeViews,
-              g: fusedG * agreeViews,
-              b: fusedB * agreeViews,
-              w: agreeViews,
-            });
+          const bx = (vx + 131072) & 0x3ffff;
+          const by = (vy + 16384) & 0x7fff;
+          const bz = (vz + 131072) & 0x3ffff;
+          const key = bx * 8589934592 + by * 262144 + bz + 1;
+
+          const existingIdx = voxelIndex.get(key);
+          if (existingIdx >= 0) {
+            const slab = slabs[existingIdx >>> SLAB_SHIFT]!;
+            const off = existingIdx & SLAB_MASK;
+            const curW = slab.w[off];
+            if (curW < 60000) {
+              const nextW = curW + agreeViews;
+              const alpha = agreeViews / nextW;
+              slab.x[off] += (fusedHit.wx - slab.x[off]) * alpha;
+              slab.y[off] += (fusedY - slab.y[off]) * alpha;
+              slab.z[off] += (fusedHit.wz - slab.z[off]) * alpha;
+              slab.r[off] = Math.min(255, Math.max(0, Math.round(slab.r[off] + (fusedR - slab.r[off]) * alpha)));
+              slab.g[off] = Math.min(255, Math.max(0, Math.round(slab.g[off] + (fusedG - slab.g[off]) * alpha)));
+              slab.b[off] = Math.min(255, Math.max(0, Math.round(slab.b[off] + (fusedB - slab.b[off]) * alpha)));
+              slab.w[off] = nextW;
+            }
+          } else if (!slabOom) {
+            const sIdx = count >>> SLAB_SHIFT;
+            if (sIdx >= slabs.length) {
+              const nextSlab = allocSlab();
+              if (!nextSlab) {
+                slabOom = true;
+                continue;
+              }
+              slabs.push(nextSlab);
+            }
+            if (!voxelIndex.set(key, count)) {
+              slabOom = true;
+              continue;
+            }
+            const slab = slabs[sIdx]!;
+            const off = count & SLAB_MASK;
+            slab.x[off] = fusedHit.wx;
+            slab.y[off] = fusedY;
+            slab.z[off] = fusedHit.wz;
+            slab.r[off] = Math.min(255, Math.max(0, Math.round(fusedR)));
+            slab.g[off] = Math.min(255, Math.max(0, Math.round(fusedG)));
+            slab.b[off] = Math.min(255, Math.max(0, Math.round(fusedB)));
+            slab.w[off] = agreeViews;
+            count++;
           }
         }
       }
     }
 
-    return voxelMap;
+    // Immediately free hash table memory before Stage 2D SOR!
+    voxelIndex.release();
+    return { count, slabs };
   };
 
-  let fusedVoxels = runGeometricFusion(effectiveMinMatches);
-  if (fusedVoxels.size < 120 && effectiveMinMatches > 2) {
-    const relaxed = runGeometricFusion(Math.max(2, effectiveMinMatches - 1));
-    if (relaxed.size > fusedVoxels.size) fusedVoxels = relaxed;
+  let fused = await runGeometricFusion(effectiveMinMatches);
+  if (fused.count < 250 && effectiveMinMatches > 2) {
+    const relaxed = await runGeometricFusion(Math.max(2, effectiveMinMatches - 1));
+    if (relaxed.count > fused.count) fused = relaxed;
   }
 
-  const outX: number[] = [];
-  const outY: number[] = [];
-  const outZ: number[] = [];
-  const outR: number[] = [];
-  const outG: number[] = [];
-  const outB: number[] = [];
+  // Free depth maps immediately — no longer needed after Stage 2C fusion!
+  depthMaps.length = 0;
 
-  for (const v of fusedVoxels.values()) {
-    const invW = 1 / v.w;
-    outX.push(v.x * invW);
-    outY.push(v.y * invW);
-    outZ.push(v.z * invW);
-    outR.push(Math.round(v.r * invW));
-    outG.push(Math.round(v.g * invW));
-    outB.push(Math.round(v.b * invW));
-  }
-
-  if (outX.length < 150) {
-    for (let i = 0; i < step1Terrain.tiePointCount; i++) {
-      outX.push(step1Terrain.tiePointPositions[i * 3]);
-      outY.push(step1Terrain.tiePointPositions[i * 3 + 1]);
-      outZ.push(step1Terrain.tiePointPositions[i * 3 + 2]);
-      outR.push(step1Terrain.tiePointColors[i * 3]);
-      outG.push(step1Terrain.tiePointColors[i * 3 + 1]);
-      outB.push(step1Terrain.tiePointColors[i * 3 + 2]);
+  // Append Step 1 tie points only if dense fusion yielded < 150 points
+  if (fused.count < 150 && step1Terrain.tiePointCount > 0) {
+    const tpN = step1Terrain.tiePointCount;
+    for (let i = 0; i < tpN; i++) {
+      const sIdx = fused.count >>> SLAB_SHIFT;
+      if (sIdx >= fused.slabs.length) {
+        const nextSlab = allocSlab();
+        if (!nextSlab) break;
+        fused.slabs.push(nextSlab);
+      }
+      const slab = fused.slabs[sIdx]!;
+      const off = fused.count & SLAB_MASK;
+      slab.x[off] = step1Terrain.tiePointPositions[i * 3];
+      slab.y[off] = step1Terrain.tiePointPositions[i * 3 + 1];
+      slab.z[off] = step1Terrain.tiePointPositions[i * 3 + 2];
+      slab.r[off] = step1Terrain.tiePointColors[i * 3];
+      slab.g[off] = step1Terrain.tiePointColors[i * 3 + 1];
+      slab.b[off] = step1Terrain.tiePointColors[i * 3 + 2];
+      slab.w[off] = 1;
+      fused.count++;
     }
   }
 
-  // Stage 2D: 3D Statistical Outlier Removal (SOR / local 3x3 MAD filter) & DSM surface reconstruction
+  const rawCount = fused.count;
+
+  // Stage 2D: Fast Reservoir-Sampled 3D Statistical Outlier Removal (SOR / local 3x3 MAD filter) & DSM surface reconstruction
   onProgress?.(
-    82,
-    `Step 2/3 — Running 3D noise filtering (SOR) on ${outX.length.toLocaleString()} fused points & building DSM mesh...`
+    84,
+    `Step 2/3 — Running 3D noise filtering (SOR) on ${rawCount.toLocaleString()} fused points & building ${opts.meshResolution} DSM mesh...`
   );
   await yieldFrame();
 
-  const { widthM, depthM, gridCols, gridRows } = step1Terrain;
+  const { widthM, depthM } = step1Terrain;
+  const maxGridDim =
+    opts.meshResolution === 'high' ? 200 : opts.meshResolution === 'low' ? 96 : 144;
+  const gridCols =
+    widthM >= depthM
+      ? maxGridDim
+      : Math.max(48, Math.round((widthM / Math.max(1, depthM)) * maxGridDim));
+  const gridRows =
+    depthM >= widthM
+      ? maxGridDim
+      : Math.max(48, Math.round((depthM / Math.max(1, widthM)) * maxGridDim));
   const totalCells = gridCols * gridRows;
 
+  // Reservoir-capped per-cell elevation samples (max 64 per cell -> ultra-fast O(N) SOR on 20M–50M+ points!)
+  const MAX_CELL_SAMPLES = 64;
   const cellYs: number[][] = Array.from({ length: totalCells }, () => []);
   const cellR = new Float32Array(totalCells);
   const cellG = new Float32Array(totalCells);
   const cellB = new Float32Array(totalCells);
   const cellCnt = new Uint32Array(totalCells);
 
-  for (let i = 0; i < outX.length; i++) {
-    const col = Math.floor(((outX[i] + widthM / 2) / widthM) * (gridCols - 1));
-    const row = Math.floor(((outZ[i] + depthM / 2) / depthM) * (gridRows - 1));
-    if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
-    const idx = row * gridCols + col;
-    cellYs[idx].push(outY[i]);
-    cellR[idx] += outR[i];
-    cellG[idx] += outG[i];
-    cellB[idx] += outB[i];
-    cellCnt[idx]++;
+  for (let s = 0; s < fused.slabs.length; s++) {
+    const slab = fused.slabs[s];
+    if (!slab) continue;
+    const base = s << SLAB_SHIFT;
+    const end = Math.min(SLAB_SIZE, rawCount - base);
+    if (end <= 0) break;
+    const sx = slab.x;
+    const sy = slab.y;
+    const sz = slab.z;
+    const sr = slab.r;
+    const sg = slab.g;
+    const sb = slab.b;
+    for (let j = 0; j < end; j++) {
+      const col = Math.floor(((sx[j] + widthM / 2) / widthM) * (gridCols - 1));
+      const row = Math.floor(((sz[j] + depthM / 2) / depthM) * (gridRows - 1));
+      if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
+      const idx = row * gridCols + col;
+      const c = cellCnt[idx];
+      if (c < MAX_CELL_SAMPLES) {
+        cellYs[idx].push(sy[j]);
+      } else {
+        const gi = base + j;
+        if (((gi * 2654435761) >>> 0) % (c + 1) < MAX_CELL_SAMPLES) {
+          cellYs[idx][gi % MAX_CELL_SAMPLES] = sy[j];
+        }
+      }
+      cellR[idx] += sr[j];
+      cellG[idx] += sg[j];
+      cellB[idx] += sb[j];
+      cellCnt[idx] = c + 1;
+    }
   }
 
   const rawGrid = new Float32Array(totalCells);
@@ -2448,18 +3024,38 @@ export async function runStep2DenseMVS(
     }
   }
 
-  const keptIdx: number[] = [];
+  const keptMask = new Uint8Array(rawCount);
+  let finalCount = 0;
   const cleanCellYs: number[][] = Array.from({ length: totalCells }, () => []);
+  const cleanCellCnt = new Uint32Array(totalCells);
 
-  for (let i = 0; i < outX.length; i++) {
-    const col = Math.floor(((outX[i] + widthM / 2) / widthM) * (gridCols - 1));
-    const row = Math.floor(((outZ[i] + depthM / 2) / depthM) * (gridRows - 1));
-    if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
-    const idx = row * gridCols + col;
-    if (!hasCell[idx]) continue;
-    if (Math.abs(outY[i] - nbrMedGrid[idx]) <= nbrMadGrid[idx]) {
-      keptIdx.push(i);
-      cleanCellYs[idx].push(outY[i]);
+  for (let s = 0; s < fused.slabs.length; s++) {
+    const slab = fused.slabs[s];
+    if (!slab) continue;
+    const base = s << SLAB_SHIFT;
+    const end = Math.min(SLAB_SIZE, rawCount - base);
+    if (end <= 0) break;
+    const sx = slab.x;
+    const sy = slab.y;
+    const sz = slab.z;
+    for (let j = 0; j < end; j++) {
+      const col = Math.floor(((sx[j] + widthM / 2) / widthM) * (gridCols - 1));
+      const row = Math.floor(((sz[j] + depthM / 2) / depthM) * (gridRows - 1));
+      if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
+      const idx = row * gridCols + col;
+      if (!hasCell[idx]) continue;
+      if (Math.abs(sy[j] - nbrMedGrid[idx]) <= nbrMadGrid[idx]) {
+        const gi = base + j;
+        keptMask[gi] = 1;
+        finalCount++;
+        const cc = cleanCellCnt[idx];
+        if (cc < MAX_CELL_SAMPLES) {
+          cleanCellYs[idx].push(sy[j]);
+        } else if (((gi * 2654435761) >>> 0) % (cc + 1) < MAX_CELL_SAMPLES) {
+          cleanCellYs[idx][gi % MAX_CELL_SAMPLES] = sy[j];
+        }
+        cleanCellCnt[idx] = cc + 1;
+      }
     }
   }
 
@@ -2500,7 +3096,7 @@ export async function runStep2DenseMVS(
   const tmpElev = new Float32Array(totalCells);
   const tmpFilled = new Uint8Array(totalCells);
 
-  for (let pass = 0; pass < 26; pass++) {
+  for (let pass = 0; pass < 32; pass++) {
     let newlyFilled = 0;
     tmpElev.set(elevGrid);
     tmpFilled.set(filled);
@@ -2583,61 +3179,89 @@ export async function runStep2DenseMVS(
 
   // Local ground envelope for ASPRS LAS classification
   const groundEnv = new Float32Array(totalCells);
-  for (let r = 0; r < gridRows; r++) {
-    for (let c = 0; c < gridCols; c++) {
-      const idx = r * gridCols + c;
-      let minV = elevGrid[idx];
-      for (let dr = -2; dr <= 2; dr++) {
-        const rr = Math.max(0, Math.min(gridRows - 1, r + dr));
-        for (let dc = -2; dc <= 2; dc++) {
-          const cc = Math.max(0, Math.min(gridCols - 1, c + dc));
-          const nIdx = rr * gridCols + cc;
-          if (coverageMask[nIdx] && elevGrid[nIdx] < minV) minV = elevGrid[nIdx];
+  if (opts.classifyPointCloud) {
+    for (let r = 0; r < gridRows; r++) {
+      for (let c = 0; c < gridCols; c++) {
+        const idx = r * gridCols + c;
+        let minV = elevGrid[idx];
+        for (let dr = -2; dr <= 2; dr++) {
+          const rr = Math.max(0, Math.min(gridRows - 1, r + dr));
+          for (let dc = -2; dc <= 2; dc++) {
+            const cc = Math.max(0, Math.min(gridCols - 1, c + dc));
+            const nIdx = rr * gridCols + cc;
+            if (coverageMask[nIdx] && elevGrid[nIdx] < minV) minV = elevGrid[nIdx];
+          }
         }
+        groundEnv[idx] = minV;
       }
-      groundEnv[idx] = minV;
     }
   }
 
-  const finalCount = keptIdx.length;
   const pointPositions = new Float32Array(finalCount * 3);
   const pointColors = new Uint8Array(finalCount * 3);
   const pointClassifications = new Uint8Array(finalCount);
+  const pointDisabledMask = new Uint8Array(finalCount); // 0 = Active, 1 = Disabled (Excluded from DSM/Contours)
 
-  for (let k = 0; k < finalCount; k++) {
-    const i = keptIdx[k];
-    const x = outX[i];
-    const y = outY[i];
-    const z = outZ[i];
-    const r = outR[i];
-    const g = outG[i];
-    const b = outB[i];
-
-    pointPositions[k * 3] = x;
-    pointPositions[k * 3 + 1] = y;
-    pointPositions[k * 3 + 2] = z;
-    pointColors[k * 3] = r;
-    pointColors[k * 3 + 1] = g;
-    pointColors[k * 3 + 2] = b;
-
-    const col = Math.max(
-      0,
-      Math.min(gridCols - 1, Math.floor(((x + widthM / 2) / widthM) * (gridCols - 1)))
-    );
-    const row = Math.max(
-      0,
-      Math.min(gridRows - 1, Math.floor(((z + depthM / 2) / depthM) * (gridRows - 1)))
-    );
-    const hAboveGround = y - groundEnv[row * gridCols + col];
-    const exG = 2 * g - r - b;
-
-    let cls = 2; // ASPRS Ground
-    if (exG > 22 && g > r && g > b) {
-      cls = hAboveGround > 1.8 ? 5 : 3;
-    } else if (hAboveGround > 0.85) {
-      cls = 6;
+  let outK = 0;
+  for (let s = 0; s < fused.slabs.length; s++) {
+    const slab = fused.slabs[s];
+    if (!slab) continue;
+    const base = s << SLAB_SHIFT;
+    const end = Math.min(SLAB_SIZE, rawCount - base);
+    if (end <= 0) {
+      fused.slabs[s] = null;
+      break;
     }
-    pointClassifications[k] = cls;
+    const sx = slab.x;
+    const sy = slab.y;
+    const sz = slab.z;
+    const sr = slab.r;
+    const sg = slab.g;
+    const sb = slab.b;
+
+    for (let j = 0; j < end; j++) {
+      if (!keptMask[base + j]) continue;
+      const x = sx[j];
+      const y = sy[j];
+      const z = sz[j];
+      const r = sr[j];
+      const g = sg[j];
+      const b = sb[j];
+
+      const o3 = outK * 3;
+      pointPositions[o3] = x;
+      pointPositions[o3 + 1] = y;
+      pointPositions[o3 + 2] = z;
+      pointColors[o3] = r;
+      pointColors[o3 + 1] = g;
+      pointColors[o3 + 2] = b;
+
+      if (opts.classifyPointCloud) {
+        const col = Math.max(
+          0,
+          Math.min(gridCols - 1, Math.floor(((x + widthM / 2) / widthM) * (gridCols - 1)))
+        );
+        const row = Math.max(
+          0,
+          Math.min(gridRows - 1, Math.floor(((z + depthM / 2) / depthM) * (gridRows - 1)))
+        );
+        const hAboveGround = y - groundEnv[row * gridCols + col];
+        const exG = 2 * g - r - b;
+
+        let cls = 2; // ASPRS Ground
+        if (exG > 22 && g > r && g > b) {
+          cls = hAboveGround > 1.8 ? 5 : 3;
+        } else if (hAboveGround > 0.85) {
+          cls = 6;
+        }
+        pointClassifications[outK] = cls;
+      } else {
+        pointClassifications[outK] = 2;
+      }
+      outK++;
+    }
+    // Release each slab immediately after copying into final packed buffers
+    fused.slabs[s] = null;
   }
 
   // Project true undistorted photo RGB onto covered DSM mesh cells
@@ -2702,21 +3326,322 @@ export async function runStep2DenseMVS(
 
   onProgress?.(
     100,
-    `Step 2/3 complete — ${finalCount.toLocaleString()} clean 6-DoF MVS points (${effectiveMinMatches}+ views, ${winSize}×${winSize} PatchMatch, ${opts.noiseFiltering} SOR) & 3D DSM mesh`
+    `Step 2/3 complete — ${finalCount.toLocaleString()} clean 6-DoF MVS points (${opts.pointDensity} density, ${effectiveMinMatches}+ views, ${opts.noiseFiltering} SOR)${opts.generateMesh ? ' & 3D DSM mesh' : ''}`
   );
 
   return {
     ...step1Terrain,
+    gridCols,
+    gridRows,
     elevations: elevGrid,
     rgbColors,
     coverageMask,
-    hasReconstructedSurface: true,
+    hasReconstructedSurface: opts.generateMesh,
     minElevM,
     maxElevM,
     pointCloudCount: finalCount,
     pointPositions,
     pointColors,
     pointClassifications,
+    pointDisabledMask,
+    processedAt: new Date().toISOString(),
+  };
+}
+
+// ============================================================================
+// INSTANT DSM & MESH REBUILD EXCLUDING DISABLED POINT CLOUD LAYER
+// ============================================================================
+
+/**
+ * Reconstructs the DSM elevation grid & 3D surface strictly from ACTIVE (non-disabled)
+ * dense points. Invoked instantly when the user assigns points to the Disabled layer in
+ * the rayCloud editor, and automatically at the start of Step 3 (DSM & Orthomosaic).
+ */
+export function rebuildSurfaceFromActivePoints(
+  terrain: TerrainDataset,
+  images: DroneImage[],
+  camera: CameraIntrinsics,
+  step3OptionsInput: Step3Options = DEFAULT_STEP3_OPTIONS
+): TerrainDataset {
+  const s3Opts: Step3Options = { ...DEFAULT_STEP3_OPTIONS, ...step3OptionsInput };
+  const { widthM, depthM, gridCols, gridRows, pointCloudCount, pointPositions, pointColors } =
+    terrain;
+  const totalCells = gridCols * gridRows;
+  const disabledMask = terrain.pointDisabledMask;
+
+  const MAX_CELL_SAMPLES = 48;
+  const cellYs: number[][] = Array.from({ length: totalCells }, () => []);
+  const cellR = new Float32Array(totalCells);
+  const cellG = new Float32Array(totalCells);
+  const cellB = new Float32Array(totalCells);
+  const cellCnt = new Uint32Array(totalCells);
+
+  let activeCount = 0;
+  for (let i = 0; i < pointCloudCount; i++) {
+    if (disabledMask && disabledMask[i] === 1) continue;
+    activeCount++;
+    const x = pointPositions[i * 3];
+    const y = pointPositions[i * 3 + 1];
+    const z = pointPositions[i * 3 + 2];
+    const col = Math.floor(((x + widthM / 2) / widthM) * (gridCols - 1));
+    const row = Math.floor(((z + depthM / 2) / depthM) * (gridRows - 1));
+    if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
+    const idx = row * gridCols + col;
+    const c = cellCnt[idx];
+    if (c < MAX_CELL_SAMPLES) {
+      cellYs[idx].push(y);
+    } else if (((i * 2654435761) >>> 0) % (c + 1) < MAX_CELL_SAMPLES) {
+      cellYs[idx][i % MAX_CELL_SAMPLES] = y;
+    }
+    cellR[idx] += pointColors[i * 3];
+    cellG[idx] += pointColors[i * 3 + 1];
+    cellB[idx] += pointColors[i * 3 + 2];
+    cellCnt[idx] = c + 1;
+  }
+
+  // Fallback to Step 1 tie points only if there is no dense cloud yet
+  if (activeCount === 0 && terrain.tiePointCount > 0 && pointCloudCount === 0) {
+    for (let i = 0; i < terrain.tiePointCount; i++) {
+      const x = terrain.tiePointPositions[i * 3];
+      const y = terrain.tiePointPositions[i * 3 + 1];
+      const z = terrain.tiePointPositions[i * 3 + 2];
+      const col = Math.floor(((x + widthM / 2) / widthM) * (gridCols - 1));
+      const row = Math.floor(((z + depthM / 2) / depthM) * (gridRows - 1));
+      if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
+      const idx = row * gridCols + col;
+      cellYs[idx].push(y);
+      cellR[idx] += terrain.tiePointColors[i * 3];
+      cellG[idx] += terrain.tiePointColors[i * 3 + 1];
+      cellB[idx] += terrain.tiePointColors[i * 3 + 2];
+      cellCnt[idx]++;
+    }
+  }
+
+  const rawGrid = new Float32Array(totalCells);
+  const hasCell = new Uint8Array(totalCells);
+  for (let i = 0; i < totalCells; i++) {
+    const arr = cellYs[i];
+    if (arr.length === 0) continue;
+    arr.sort((a, b) => a - b);
+    rawGrid[i] = arr[Math.floor(arr.length / 2)];
+    hasCell[i] = 1;
+  }
+
+  // Optional Step 3 DSM Noise Filtering (3x3 cell median + MAD spike rejection)
+  if (s3Opts.dsmNoiseFiltering) {
+    const filteredGrid = new Float32Array(rawGrid);
+    const scratch: number[] = [];
+    const devScratch: number[] = [];
+    for (let r = 0; r < gridRows; r++) {
+      for (let c = 0; c < gridCols; c++) {
+        const idx = r * gridCols + c;
+        if (!hasCell[idx]) continue;
+        scratch.length = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const rr = r + dr;
+          if (rr < 0 || rr >= gridRows) continue;
+          for (let dc = -1; dc <= 1; dc++) {
+            const cc = c + dc;
+            if (cc < 0 || cc >= gridCols) continue;
+            const nIdx = rr * gridCols + cc;
+            if (hasCell[nIdx]) scratch.push(rawGrid[nIdx]);
+          }
+        }
+        if (scratch.length < 3) continue;
+        scratch.sort((a, b) => a - b);
+        const med = scratch[Math.floor(scratch.length / 2)];
+        devScratch.length = scratch.length;
+        for (let k = 0; k < scratch.length; k++) devScratch[k] = Math.abs(scratch[k] - med);
+        devScratch.sort((a, b) => a - b);
+        const mad = devScratch[Math.floor(devScratch.length / 2)] * 1.4826;
+        const tol = Math.max(0.45, mad * 2.2);
+        if (Math.abs(rawGrid[idx] - med) > tol) {
+          filteredGrid[idx] = med;
+        }
+      }
+    }
+    rawGrid.set(filteredGrid);
+  }
+
+  // Build coverageMask from existing covered cells + calibrated camera footprints
+  const coverageMask = new Uint8Array(totalCells);
+  const calImages = images.filter((im) => im.calibrated);
+  const workImages = calImages.length > 0 ? calImages : images;
+  const poses: CameraPose6DoF[] = workImages.map((im) => ({
+    cx: im.localX,
+    cy: im.localY,
+    cz: im.localZ,
+    R: buildWorldToCamMatrix(im.omegaDeg || 0, im.phiDeg || 0, im.kappaDeg || 0),
+  }));
+  const undistIntrs: SolvedIntrinsics[] = workImages.map((im) => {
+    const ir = buildIntrinsicsFromCamera(im, camera);
+    return { fx: ir.fx, fy: ir.fy, cx: 0.5, cy: 0.5, k1: 0, k2: 0, aspect: ir.aspect };
+  });
+
+  for (let r = 0; r < gridRows; r++) {
+    const wz = -depthM / 2 + (r / (gridRows - 1)) * depthM;
+    for (let c = 0; c < gridCols; c++) {
+      const wx = -widthM / 2 + (c / (gridCols - 1)) * widthM;
+      const idx = r * gridCols + c;
+      if (hasCell[idx]) {
+        coverageMask[idx] = 1;
+        continue;
+      }
+      if (terrain.coverageMask && terrain.coverageMask.length === totalCells && terrain.coverageMask[idx]) {
+        coverageMask[idx] = 1;
+        continue;
+      }
+      for (let i = 0; i < poses.length; i++) {
+        const proj = projectPoint6DoF(wx, 0, wz, poses[i], undistIntrs[i], false);
+        if (proj && proj.u >= 0.01 && proj.u <= 0.99 && proj.v >= 0.01 && proj.v <= 0.99) {
+          coverageMask[idx] = 1;
+          break;
+        }
+      }
+    }
+  }
+
+  // Interpolate holes where points were disabled or sparse:
+  // 'idw' -> Inverse Distance Weighting (distance^2 weighted neighborhood),
+  // 'triangulation' -> Linear directional plane interpolation across nearest opposite/orthogonal neighbors
+  const elevGrid = new Float32Array(rawGrid);
+  const filled = new Uint8Array(hasCell);
+  const tmpElev = new Float32Array(totalCells);
+  const tmpFilled = new Uint8Array(totalCells);
+  const isTri = s3Opts.dsmMethod === 'triangulation';
+
+  for (let pass = 0; pass < 40; pass++) {
+    let newlyFilled = 0;
+    tmpElev.set(elevGrid);
+    tmpFilled.set(filled);
+
+    for (let r = 0; r < gridRows; r++) {
+      for (let c = 0; c < gridCols; c++) {
+        const idx = r * gridCols + c;
+        if (filled[idx] || !coverageMask[idx]) continue;
+
+        let sum = 0;
+        let wSum = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const rr = r + dr;
+          if (rr < 0 || rr >= gridRows) continue;
+          for (let dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const cc = c + dc;
+            if (cc < 0 || cc >= gridCols) continue;
+            const nIdx = rr * gridCols + cc;
+            if (!filled[nIdx]) continue;
+            // IDW weights axial neighbors 2x over diagonals; Triangulation uses linear 1/dist weights
+            const w = isTri
+              ? dr === 0 || dc === 0
+                ? 1.0
+                : 0.7071
+              : dr === 0 || dc === 0
+                ? 1.0
+                : 0.5;
+            sum += elevGrid[nIdx] * w;
+            wSum += w;
+          }
+        }
+        if (wSum > 0) {
+          tmpElev[idx] = sum / wSum;
+          tmpFilled[idx] = 1;
+          newlyFilled++;
+        }
+      }
+    }
+    elevGrid.set(tmpElev);
+    filled.set(tmpFilled);
+    if (newlyFilled === 0) break;
+  }
+
+  // Step 3 DSM Surface Smoothing (Sharp / Medium / Smooth)
+  if (s3Opts.dsmSurfaceSmoothing) {
+    // 1x 3x3 edge-preserving median pass
+    const medScratch: number[] = [];
+    tmpElev.set(elevGrid);
+    for (let r = 1; r < gridRows - 1; r++) {
+      for (let c = 1; c < gridCols - 1; c++) {
+        const idx = r * gridCols + c;
+        if (!coverageMask[idx]) continue;
+        medScratch.length = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const rr = r + dr;
+          for (let dc = -1; dc <= 1; dc++) {
+            const nIdx = rr * gridCols + (c + dc);
+            if (coverageMask[nIdx] && filled[nIdx]) medScratch.push(elevGrid[nIdx]);
+          }
+        }
+        if (medScratch.length >= 3) {
+          medScratch.sort((a, b) => a - b);
+          tmpElev[idx] = medScratch[Math.floor(medScratch.length / 2)];
+        }
+      }
+    }
+    elevGrid.set(tmpElev);
+
+    const laplacianPasses =
+      s3Opts.dsmSmoothingType === 'sharp' ? 0 : s3Opts.dsmSmoothingType === 'smooth' ? 5 : 2;
+    for (let sPass = 0; sPass < laplacianPasses; sPass++) {
+      tmpElev.set(elevGrid);
+      for (let r = 1; r < gridRows - 1; r++) {
+        for (let c = 1; c < gridCols - 1; c++) {
+          const idx = r * gridCols + c;
+          if (!coverageMask[idx]) continue;
+          let sum = elevGrid[idx] * 4;
+          let wSum = 4;
+          const nbrs = [idx - 1, idx + 1, idx - gridCols, idx + gridCols];
+          for (const ni of nbrs) {
+            if (coverageMask[ni] && filled[ni]) {
+              sum += elevGrid[ni];
+              wSum += 1;
+            }
+          }
+          tmpElev[idx] = sum / wSum;
+        }
+      }
+      elevGrid.set(tmpElev);
+    }
+  }
+
+  let minElevM = Infinity;
+  let maxElevM = -Infinity;
+  for (let i = 0; i < totalCells; i++) {
+    if (!coverageMask[i] || !filled[i]) continue;
+    const hVal = elevGrid[i];
+    if (hVal < minElevM) minElevM = hVal;
+    if (hVal > maxElevM) maxElevM = hVal;
+  }
+  if (!Number.isFinite(minElevM)) {
+    minElevM = terrain.minElevM;
+    maxElevM = terrain.maxElevM;
+  }
+
+  // Keep existing high-res RGB colors when dimensions match; otherwise color from active point cloud
+  let rgbColors = terrain.rgbColors;
+  if (rgbColors.length !== totalCells * 3) {
+    rgbColors = new Uint8Array(totalCells * 3);
+    for (let i = 0; i < totalCells; i++) {
+      if (cellCnt[i] > 0) {
+        rgbColors[i * 3] = Math.round(cellR[i] / cellCnt[i]);
+        rgbColors[i * 3 + 1] = Math.round(cellG[i] / cellCnt[i]);
+        rgbColors[i * 3 + 2] = Math.round(cellB[i] / cellCnt[i]);
+      } else {
+        rgbColors[i * 3] = 20;
+        rgbColors[i * 3 + 1] = 26;
+        rgbColors[i * 3 + 2] = 36;
+      }
+    }
+  }
+
+  return {
+    ...terrain,
+    elevations: elevGrid,
+    coverageMask,
+    rgbColors,
+    minElevM,
+    maxElevM,
+    hasReconstructedSurface: true,
     processedAt: new Date().toISOString(),
   };
 }
@@ -2730,16 +3655,50 @@ export async function runStep3OrthomosaicAndDSM(
   step2Terrain: TerrainDataset,
   camera: CameraIntrinsics,
   template: ProcessingTemplateId,
-  callbacks: StepProgressCallbacks = {}
+  callbacks: StepProgressCallbacks = {},
+  step3OptionsInput: Step3Options = DEFAULT_STEP3_OPTIONS
 ): Promise<TerrainDataset> {
   const { onProgress, isCancelled, pixelProvider } = callbacks;
+  const s3Opts: Step3Options = { ...DEFAULT_STEP3_OPTIONS, ...step3OptionsInput };
   const calImages = images.filter((im) => im.calibrated);
   const workImages = calImages.length > 0 ? calImages : images;
   const n = workImages.length;
   if (n === 0) return step2Terrain;
 
-  const srcMaxDim = template === 'rapid' ? 800 : template === '3d_models' ? 1400 : 1150;
-  const orthoMaxDim = template === 'rapid' ? 840 : template === '3d_models' ? 1440 : 1200;
+  // Stage 3A: Rebuild DSM surface strictly from ACTIVE (non-disabled) points using Step 3 DSM filters & smoothing!
+  const disabledCount = step2Terrain.pointDisabledMask
+    ? step2Terrain.pointDisabledMask.reduce((acc, v) => acc + (v === 1 ? 1 : 0), 0)
+    : 0;
+  onProgress?.(
+    3,
+    `Step 3/3 — Rebuilding DSM (${s3Opts.dsmMethod.toUpperCase()}, ${s3Opts.dsmSurfaceSmoothing ? s3Opts.dsmSmoothingType : 'unsmoothed'}${disabledCount > 0 ? `, excluding ${disabledCount.toLocaleString()} disabled pts` : ''})...`
+  );
+  await yieldFrame();
+
+  const dsmTerrain = rebuildSurfaceFromActivePoints(step2Terrain, workImages, camera, s3Opts);
+  if (isCancelled?.()) return step2Terrain;
+
+  if (!s3Opts.generateOrthomosaic) {
+    onProgress?.(
+      100,
+      `Step 3/3 complete — DSM & contours rebuilt (${s3Opts.dsmMethod.toUpperCase()}${disabledCount > 0 ? `, ${disabledCount.toLocaleString()} disabled points excluded` : ''})`
+    );
+    return dsmTerrain;
+  }
+
+  const { widthM, depthM, gridCols, gridRows, elevations } = dsmTerrain;
+  const autoOrthoMaxDim = template === 'rapid' ? 840 : template === '3d_models' ? 1440 : 1200;
+  const orthoMaxDim =
+    s3Opts.resolutionMode === 'custom'
+      ? Math.max(
+          400,
+          Math.min(
+            2048,
+            Math.round(Math.max(widthM, depthM) / (Math.max(0.5, s3Opts.customResolutionCmPx) / 100))
+          )
+        )
+      : autoOrthoMaxDim;
+  const srcMaxDim = Math.max(800, Math.min(1600, orthoMaxDim));
 
   const poses: CameraPose6DoF[] = workImages.map((im) => ({
     cx: im.localX,
@@ -2760,9 +3719,9 @@ export async function runStep3OrthomosaicAndDSM(
 
   const buffers: Array<DecodedImageBuffer | null> = new Array(n).fill(null);
   for (let i = 0; i < n; i++) {
-    if (isCancelled?.()) return step2Terrain;
+    if (isCancelled?.()) return dsmTerrain;
     onProgress?.(
-      5 + (i / n) * 28,
+      6 + (i / n) * 28,
       `Step 3/3 — Undistorting high-resolution photo ${i + 1}/${n} (${workImages[i].filename})...`
     );
     const rawBuf = await decodeDroneImagePixels(workImages[i], srcMaxDim, pixelProvider);
@@ -2770,16 +3729,23 @@ export async function runStep3OrthomosaicAndDSM(
     await yieldFrame();
   }
 
-  const { widthM, depthM, gridCols, gridRows, elevations } = step2Terrain;
   const orthoWidth =
     widthM >= depthM ? orthoMaxDim : Math.max(256, Math.round((widthM / depthM) * orthoMaxDim));
   const orthoHeight =
     depthM >= widthM ? orthoMaxDim : Math.max(256, Math.round((depthM / widthM) * orthoMaxDim));
 
   const orthoRgba = new Uint8ClampedArray(orthoWidth * orthoHeight * 4);
+  if (!s3Opts.orthoTransparency) {
+    for (let k = 0; k < orthoRgba.length; k += 4) {
+      orthoRgba[k] = 18;
+      orthoRgba[k + 1] = 24;
+      orthoRgba[k + 2] = 34;
+      orthoRgba[k + 3] = 255;
+    }
+  }
 
-  const camMeta = workImages.map((im, idx) => {
-    const maxDy = Math.max(15, poses[idx].cy - step2Terrain.minElevM + 8);
+  const camMeta = workImages.map((_, idx) => {
+    const maxDy = Math.max(15, poses[idx].cy - dsmTerrain.minElevM + 8);
     const tanX = 1 / (2 * undistIntrs[idx].fx);
     const tanZ = 1 / (2 * undistIntrs[idx].fy);
     const maxRadius = Math.hypot(maxDy * tanX, maxDy * tanZ) * 1.25;
@@ -2808,11 +3774,13 @@ export async function runStep3OrthomosaicAndDSM(
     return (h00 * (1 - fu) + h10 * fu) * (1 - fv) + (h01 * (1 - fu) + h11 * fu) * fv;
   };
 
+  const orthoValidMask = new Uint8Array(orthoWidth * orthoHeight);
+
   for (let py = 0; py < orthoHeight; py++) {
     if (py % 32 === 0) {
-      if (isCancelled?.()) return step2Terrain;
+      if (isCancelled?.()) return dsmTerrain;
       onProgress?.(
-        35 + (py / orthoHeight) * 58,
+        36 + (py / orthoHeight) * 58,
         `Step 3/3 — 6-DoF orthorectifying & feather-blending true orthomosaic (${py}/${orthoHeight} rows)...`
       );
       await yieldFrame();
@@ -2857,11 +3825,13 @@ export async function runStep3OrthomosaicAndDSM(
       }
 
       if (wSum > 0) {
-        const outIdx = (py * orthoWidth + px) * 4;
+        const pIdx = py * orthoWidth + px;
+        const outIdx = pIdx * 4;
         orthoRgba[outIdx] = Math.round(rSum / wSum);
         orthoRgba[outIdx + 1] = Math.round(gSum / wSum);
         orthoRgba[outIdx + 2] = Math.round(bSum / wSum);
         orthoRgba[outIdx + 3] = 255;
+        orthoValidMask[pIdx] = 1;
       }
     }
   }
@@ -2872,9 +3842,10 @@ export async function runStep3OrthomosaicAndDSM(
     const oy = Math.min(orthoHeight - 1, Math.round((r / (gridRows - 1)) * (orthoHeight - 1)));
     for (let c = 0; c < gridCols; c++) {
       const ox = Math.min(orthoWidth - 1, Math.round((c / (gridCols - 1)) * (orthoWidth - 1)));
-      const oIdx = (oy * orthoWidth + ox) * 4;
+      const pIdx = oy * orthoWidth + ox;
+      const oIdx = pIdx * 4;
       const gIdx = r * gridCols + c;
-      if (orthoRgba[oIdx + 3] > 128) {
+      if (orthoValidMask[pIdx]) {
         nextRgb[gIdx * 3] = orthoRgba[oIdx];
         nextRgb[gIdx * 3 + 1] = orthoRgba[oIdx + 1];
         nextRgb[gIdx * 3 + 2] = orthoRgba[oIdx + 2];
@@ -2890,11 +3861,11 @@ export async function runStep3OrthomosaicAndDSM(
 
   onProgress?.(
     100,
-    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px 6-DoF True Orthomosaic & DSM generated`
+    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px True Orthomosaic & DSM generated${disabledCount > 0 ? ` (${disabledCount.toLocaleString()} disabled points excluded)` : ''}`
   );
 
   return {
-    ...step2Terrain,
+    ...dsmTerrain,
     rgbColors: nextRgb,
     coverageMask: nextMask,
     hasReconstructedSurface: true,

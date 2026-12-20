@@ -13,10 +13,10 @@ import {
   Box,
 } from 'lucide-react';
 import type {
+  AllProcessingOptions,
   CameraIntrinsics,
   ContourSettings,
   CRSDefinition,
-  DenseCloudOptions,
   DroneImage,
   GPUInfo,
   GroundControlPoint,
@@ -32,8 +32,8 @@ import type {
   UnitSystem,
   WorkspaceTab,
 } from './types/photogrammetry';
-import { DEFAULT_DENSE_CLOUD_OPTIONS } from './types/photogrammetry';
-import { CRS_CATALOG, DEFAULT_CRS } from './lib/geospatial/crsDatabase';
+import { DEFAULT_PROCESSING_OPTIONS } from './types/photogrammetry';
+import { CRS_CATALOG, DEFAULT_CRS, METERS_TO_US_FT } from './lib/geospatial/crsDatabase';
 import { parseJpegExif } from './lib/geospatial/exifParser';
 import { buildEmptyTerrainDataset } from './lib/geospatial/terrainEngine';
 import { generateContours } from './lib/geospatial/contours';
@@ -45,6 +45,7 @@ import {
 } from './lib/geospatial/cameraCalibration';
 import {
   computeFlightLocalLayout,
+  rebuildSurfaceFromActivePoints,
   reoptimizeBundleWithGcps,
   runStep1InitialSfM,
   runStep2DenseMVS,
@@ -137,6 +138,7 @@ export default function App() {
     tiePoints: true,
     gcps: true,
     denseCloud: false,
+    disabledPoints: false,
     mesh: true,
     contours: true,
   });
@@ -156,8 +158,10 @@ export default function App() {
   const [runningStep, setRunningStep] = useState<ProcessingStepKey | null>(null);
   const [progressPct, setProgressPct] = useState(0);
   const [statusDetail, setStatusDetail] = useState('');
-  const [denseCloudOptions, setDenseCloudOptions] = useState<DenseCloudOptions>(() => ({
-    ...DEFAULT_DENSE_CLOUD_OPTIONS,
+  const [processingOptions, setProcessingOptions] = useState<AllProcessingOptions>(() => ({
+    step1: { ...DEFAULT_PROCESSING_OPTIONS.step1 },
+    step2: { ...DEFAULT_PROCESSING_OPTIONS.step2 },
+    step3: { ...DEFAULT_PROCESSING_OPTIONS.step3 },
   }));
   const cancelProcessRef = useRef(false);
 
@@ -172,9 +176,10 @@ export default function App() {
 
   const [contourSettings, setContourSettings] = useState<ContourSettings>({
     enabled: true,
-    intervalM: 1.5,
-    resolutionM: 2.0,
-    majorIndexEvery: 4,
+    intervalM: 2 / METERS_TO_US_FT, // Clean 2.0 ft default for US Survey Feet projects
+    resolutionM: 5 / METERS_TO_US_FT,
+    baseElevationM: 0,
+    majorIndexEvery: 5,
     minVertices: 4,
     smoothingPasses: 2,
     includeLabels: true,
@@ -215,9 +220,53 @@ export default function App() {
   }, [recentProjects]);
 
   const contours = useMemo(
-    () => generateContours(terrain, contourSettings),
-    [terrain, contourSettings]
+    () => generateContours(terrain, contourSettings, unitSystem),
+    [terrain, contourSettings, unitSystem]
   );
+
+  const { activePointCount, disabledPointCount } = useMemo(() => {
+    const total = terrain.pointCloudCount;
+    const mask = terrain.pointDisabledMask;
+    if (!mask || mask.length !== total) {
+      return { activePointCount: total, disabledPointCount: 0 };
+    }
+    let dis = 0;
+    for (let i = 0; i < total; i++) {
+      if (mask[i] === 1) dis++;
+    }
+    return { activePointCount: total - dis, disabledPointCount: dis };
+  }, [terrain.pointCloudCount, terrain.pointDisabledMask]);
+
+  const formatPtCount = (n: number) => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+    return String(n);
+  };
+
+  const handleUpdatePointDisabledMask = (nextMask: Uint8Array, rebuildSurface = true) => {
+    setTerrain((prev) => {
+      const withMask: TerrainDataset = {
+        ...prev,
+        pointDisabledMask: nextMask,
+      };
+      if (!rebuildSurface) return withMask;
+      const rebuilt = rebuildSurfaceFromActivePoints(
+        withMask,
+        images,
+        camera,
+        processingOptions.step3
+      );
+      setMeasurements((prevM) =>
+        prevM.map((m) => ({ ...m, ...computeMeasurementMetrics(m, rebuilt) }))
+      );
+      let disCnt = 0;
+      for (let i = 0; i < nextMask.length; i++) if (nextMask[i] === 1) disCnt++;
+      setStatusDetail(
+        `Point cloud updated — ${(prev.pointCloudCount - disCnt).toLocaleString()} active, ${disCnt.toLocaleString()} disabled (DSM & Contours rebuilt excluding disabled layer)`
+      );
+      return rebuilt;
+    });
+  };
 
   const upsertRecentProject = (summary: ProjectSummary) => {
     setRecentProjects((prev) => {
@@ -291,7 +340,8 @@ export default function App() {
             currentCam,
             currentRS,
             projectTemplate,
-            stepCallbacks
+            stepCallbacks,
+            processingOptions.step1
           );
           if (cancelProcessRef.current) break;
 
@@ -325,7 +375,8 @@ export default function App() {
                   setProgressPct(Math.min(99, basePct + (p / 100) * slice * 0.35));
                   setStatusDetail(d);
                 },
-              }
+              },
+              processingOptions.step1
             );
             if (cancelProcessRef.current) break;
             currentImages = sfmRes.images;
@@ -346,7 +397,7 @@ export default function App() {
             currentCam,
             projectTemplate,
             stepCallbacks,
-            denseCloudOptions
+            processingOptions.step2
           );
           if (cancelProcessRef.current) break;
 
@@ -357,22 +408,30 @@ export default function App() {
           );
           updatedCompletion = { ...updatedCompletion, step1: true, step2: true };
           setCompletedSteps(updatedCompletion);
-          setLayers((prev) => ({ ...prev, denseCloud: true, mesh: true }));
+          setLayers((prev) => ({
+            ...prev,
+            denseCloud: true,
+            mesh: processingOptions.step2.generateMesh,
+          }));
         } else if (stepKey === 'step3') {
           const nextTerrain = await runStep3OrthomosaicAndDSM(
             currentImages,
             currentTerrain,
             currentCam,
             projectTemplate,
-            stepCallbacks
+            stepCallbacks,
+            processingOptions.step3
           );
           if (cancelProcessRef.current) break;
 
           currentTerrain = nextTerrain;
           setTerrain(nextTerrain);
+          setMeasurements((prev) =>
+            prev.map((m) => ({ ...m, ...computeMeasurementMetrics(m, nextTerrain) }))
+          );
           updatedCompletion = { ...updatedCompletion, step1: true, step2: true, step3: true };
           setCompletedSteps(updatedCompletion);
-          setLayers((prev) => ({ ...prev, contours: true }));
+          setLayers((prev) => ({ ...prev, contours: processingOptions.step3.generateContours }));
         }
       }
     } finally {
@@ -449,6 +508,12 @@ export default function App() {
     setProjectTemplate(res.template);
     setActiveCRS(res.crs);
     setUnitSystem(res.unitSystem);
+    setContourSettings((prev) => ({
+      ...prev,
+      intervalM: res.unitSystem === 'us_ft' ? 2 / METERS_TO_US_FT : 1.0,
+      resolutionM: res.unitSystem === 'us_ft' ? 5 / METERS_TO_US_FT : 2.0,
+      baseElevationM: 0,
+    }));
     setTerrain(freshTerrain);
     setImages(uncalibratedImgs);
     setGcps([]);
@@ -471,6 +536,7 @@ export default function App() {
       tiePoints: true,
       gcps: true,
       denseCloud: false,
+      disabledPoints: false,
       mesh: true,
       contours: true,
     });
@@ -946,11 +1012,7 @@ export default function App() {
                       Tie Points
                     </span>
                     <span className="font-mono text-[10px] text-slate-500 tabular-nums">
-                      {completedSteps.step1
-                        ? terrain.tiePointCount >= 1000
-                          ? `${(terrain.tiePointCount / 1000).toFixed(1)}k`
-                          : terrain.tiePointCount
-                        : '—'}
+                      {completedSteps.step1 ? formatPtCount(terrain.tiePointCount) : '—'}
                     </span>
                   </label>
 
@@ -968,30 +1030,69 @@ export default function App() {
                     <span className="font-mono text-[10px] text-slate-500">{gcps.length}</span>
                   </label>
 
-                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
-                    <span
-                      className={`inline-flex items-center gap-2 ${
-                        completedSteps.step2 ? 'text-slate-200' : 'text-slate-500'
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={layers.denseCloud}
-                        disabled={!completedSteps.step2}
-                        onChange={(e) => setLayers((l) => ({ ...l, denseCloud: e.target.checked }))}
-                        className="accent-amber-500"
-                      />
-                      <Layers className="w-3.5 h-3.5 text-slate-300" />
-                      Point Clouds
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-500 tabular-nums">
-                      {completedSteps.step2
-                        ? terrain.pointCloudCount >= 1000
-                          ? `${(terrain.pointCloudCount / 1000).toFixed(1)}k`
-                          : terrain.pointCloudCount
-                        : 'Step 2'}
-                    </span>
-                  </label>
+                  <div className="space-y-0.5">
+                    <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
+                      <span
+                        className={`inline-flex items-center gap-2 ${
+                          completedSteps.step2 ? 'text-slate-200' : 'text-slate-500'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={layers.denseCloud}
+                          disabled={!completedSteps.step2}
+                          onChange={(e) => setLayers((l) => ({ ...l, denseCloud: e.target.checked }))}
+                          className="accent-amber-500"
+                        />
+                        <Layers className="w-3.5 h-3.5 text-slate-300" />
+                        Point Clouds
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                        {completedSteps.step2 ? formatPtCount(activePointCount) : 'Step 2'}
+                      </span>
+                    </label>
+
+                    {/* Pix4D-style Point Groups sub-layers (Active vs Disabled excluded from DSM & Contours) */}
+                    {completedSteps.step2 && terrain.pointCloudCount > 0 && (
+                      <div className="ml-5 pl-2 border-l border-white/10 space-y-0.5">
+                        <label className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-[#18212f] cursor-pointer text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={layers.denseCloud}
+                              onChange={(e) =>
+                                setLayers((l) => ({ ...l, denseCloud: e.target.checked }))
+                              }
+                              className="accent-teal-400"
+                            />
+                            <span className="w-2 h-2 rounded-full bg-teal-400 shrink-0" />
+                            Active (DSM)
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                            {formatPtCount(activePointCount)}
+                          </span>
+                        </label>
+
+                        <label className="flex items-center justify-between gap-2 px-2 py-1 rounded hover:bg-[#18212f] cursor-pointer text-[11px]">
+                          <span className="inline-flex items-center gap-1.5 text-rose-300">
+                            <input
+                              type="checkbox"
+                              checked={layers.disabledPoints}
+                              onChange={(e) =>
+                                setLayers((l) => ({ ...l, disabledPoints: e.target.checked }))
+                              }
+                              className="accent-rose-500"
+                            />
+                            <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                            Disabled
+                          </span>
+                          <span className="font-mono text-[10px] text-rose-400 tabular-nums">
+                            {formatPtCount(disabledPointCount)}
+                          </span>
+                        </label>
+                      </div>
+                    )}
+                  </div>
 
                   <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
                     <span
@@ -1091,6 +1192,10 @@ export default function App() {
               onDeleteMeasurement={(id) =>
                 setMeasurements((prev) => prev.filter((m) => m.id !== id))
               }
+              onUpdatePointDisabledMask={handleUpdatePointDisabledMask}
+              onEnsureDenseCloudVisible={() =>
+                setLayers((l) => (l.denseCloud ? l : { ...l, denseCloud: true }))
+              }
               activeCRS={activeCRS}
               siteCalibration={siteCalibration}
               unitSystem={unitSystem}
@@ -1185,8 +1290,11 @@ export default function App() {
         progressPct={progressPct}
         statusDetail={statusDetail}
         gpuInfo={gpuInfo}
-        denseCloudOptions={denseCloudOptions}
-        onChangeDenseCloudOptions={setDenseCloudOptions}
+        processingOptions={processingOptions}
+        onChangeProcessingOptions={setProcessingOptions}
+        contourSettings={contourSettings}
+        onChangeContourSettings={setContourSettings}
+        unitSystem={unitSystem}
         onStartProcessing={() => executeSelectedSteps()}
         onStopProcessing={() => {
           cancelProcessRef.current = true;

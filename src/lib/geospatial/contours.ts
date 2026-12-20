@@ -1,4 +1,5 @@
-import type { ContourLine, ContourSettings, TerrainDataset } from '../../types/photogrammetry';
+import type { ContourLine, ContourSettings, TerrainDataset, UnitSystem } from '../../types/photogrammetry';
+import { METERS_TO_US_FT } from './crsDatabase';
 import { isCellCovered, sampleTerrainElevation } from './terrainEngine';
 
 interface Segment {
@@ -10,20 +11,24 @@ interface Segment {
 
 /**
  * Extracts real iso-elevation contour polylines using Marching Squares at the user's
- * specified contour interval (intervalM) and grid resolution (resolutionM), restricted
- * to cells covered by reconstructed photogrammetry imagery.
+ * specified contour interval and grid resolution, snapped cleanly to exact multiples
+ * in the active project unit system (US Survey Feet or Meters) relative to baseElevationM,
+ * restricted to cells covered by reconstructed photogrammetry imagery.
  */
 export function generateContours(
   terrain: TerrainDataset,
-  settings: ContourSettings
+  settings: ContourSettings,
+  unitSystem: UnitSystem = 'metric'
 ): ContourLine[] {
   if (!terrain.hasReconstructedSurface) {
     return [];
   }
 
-  const interval = Math.max(0.1, settings.intervalM);
-  const resolution = Math.max(0.5, Math.min(20, settings.resolutionM));
+  const isFeet = unitSystem === 'us_ft';
+  const intervalM = Math.max(0.05, settings.intervalM);
+  const resolution = Math.max(0.25, Math.min(25, settings.resolutionM));
   const majorEvery = Math.max(1, Math.round(settings.majorIndexEvery));
+  const baseElevM = settings.baseElevationM ?? 0;
 
   const cols = Math.max(8, Math.min(260, Math.round(terrain.widthM / resolution) + 1));
   const rows = Math.max(8, Math.min(260, Math.round(terrain.depthM / resolution) + 1));
@@ -57,17 +62,25 @@ export function generateContours(
     }
   }
 
-  if (!Number.isFinite(minAbs) || !Number.isFinite(maxAbs) || maxAbs - minAbs < interval * 0.5) {
+  if (!Number.isFinite(minAbs) || !Number.isFinite(maxAbs) || maxAbs - minAbs < intervalM * 0.5) {
     return [];
   }
 
-  const startLevel = Math.ceil(minAbs / interval) * interval;
+  // Step contour levels cleanly in the project's active unit system (US Survey Feet or Meters)
+  const scaleToUnit = isFeet ? METERS_TO_US_FT : 1;
+  const intervalUnit = Math.max(0.1, Number((intervalM * scaleToUnit).toFixed(4)));
+  const baseUnit = baseElevM * scaleToUnit;
+  const minUnit = minAbs * scaleToUnit;
+  const maxUnit = maxAbs * scaleToUnit;
+
+  const startStepIdx = Math.ceil((minUnit - baseUnit) / intervalUnit);
+  const endStepIdx = Math.floor((maxUnit - baseUnit) / intervalUnit);
   const contours: ContourLine[] = [];
 
-  for (let level = startLevel; level <= maxAbs; level += interval) {
-    const levelRounded = Number(level.toFixed(4));
-    const idxNumber = Math.round(levelRounded / interval);
-    const isMajor = idxNumber % majorEvery === 0;
+  for (let stepIdx = startStepIdx; stepIdx <= endStepIdx; stepIdx++) {
+    const levelUnit = baseUnit + stepIdx * intervalUnit;
+    const levelRounded = Number((levelUnit / scaleToUnit).toFixed(6));
+    const isMajor = ((stepIdx % majorEvery) + majorEvery) % majorEvery === 0;
 
     const segments: Segment[] = [];
 
