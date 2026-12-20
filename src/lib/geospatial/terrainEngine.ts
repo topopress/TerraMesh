@@ -1,9 +1,14 @@
 import type {
+  CameraIntrinsics,
   DroneImage,
   GroundControlPoint,
   TerrainDataset,
 } from '../../types/photogrammetry';
-import { getCameraHalfFovRatios } from '../photogrammetry/sfmEngine';
+import {
+  getCameraHalfFovRatios,
+  projectPointToImage,
+  unprojectImageRay,
+} from '../photogrammetry/sfmEngine';
 
 /**
  * Bilinear height interpolation on any TerrainDataset at local (x, z).
@@ -113,47 +118,35 @@ export function buildEmptyTerrainDataset(options?: {
 
 /**
  * Projects a 3D world point (localX, localY, localZ) into a drone camera image's normalized (u, v) coordinates.
- * Uses the exact same camera FOV & heading model as the SfM/MVS/Orthomosaic engine.
+ * Uses the exact 6-DoF (omega, phi, kappa) + Brown-Conrady camera model from the SfM/MVS/Orthomosaic engine.
  * Returns null if the point is outside the camera frustum footprint.
  */
 export function projectWorldToDroneImage(
   worldX: number,
   worldY: number,
   worldZ: number,
-  img: DroneImage
+  img: DroneImage,
+  camera?: CameraIntrinsics
 ): { u: number; v: number } | null {
-  const dy = img.localY - worldY;
-  if (dy <= 2) return null;
-
-  const { tanHalfX, tanHalfZ } = getCameraHalfFovRatios(img);
-  const halfFootprintX = dy * tanHalfX;
-  const halfFootprintZ = dy * tanHalfZ;
-
-  const dx = worldX - img.localX;
-  const dz = worldZ - img.localZ;
-
-  const rad = (-img.kappaDeg * Math.PI) / 180;
-  const rx = dx * Math.cos(rad) - dz * Math.sin(rad);
-  const rz = dx * Math.sin(rad) + dz * Math.cos(rad);
-
-  const u = 0.5 + rx / (2 * halfFootprintX);
-  const v = 0.5 + rz / (2 * halfFootprintZ);
-
-  if (u >= 0.02 && u <= 0.98 && v >= 0.02 && v <= 0.98) {
-    return { u, v };
+  const { tanHalfX, tanHalfZ } = getCameraHalfFovRatios(img, camera);
+  const proj = projectPointToImage(worldX, worldY, worldZ, img, tanHalfX, tanHalfZ, camera);
+  if (!proj) return null;
+  if (proj.u >= 0.02 && proj.u <= 0.98 && proj.v >= 0.02 && proj.v <= 0.98) {
+    return { u: proj.u, v: proj.v };
   }
   return null;
 }
 
 /**
  * Triangulates an updated approximate 3D world position (localX, localY, localZ) from 2 or more
- * user-placed GCP marks using least-squares 3D camera ray intersection (inverse of projectWorldToDroneImage).
+ * user-placed GCP marks using least-squares 6-DoF 3D camera ray intersection (inverse of projectWorldToDroneImage).
  * Falls back to ray-plane intersection at fallbackY if camera rays are nearly parallel.
  */
 export function triangulateGcpFromMarks(
   marks: Array<{ imageId: string; u: number; v: number }>,
   images: DroneImage[],
-  fallbackY: number
+  fallbackY: number,
+  camera?: CameraIntrinsics
 ): { localX: number; localY: number; localZ: number } | null {
   const imageById = new Map<string, DroneImage>();
   for (const img of images) {
@@ -165,26 +158,15 @@ export function triangulateGcpFromMarks(
     const img = imageById.get(mark.imageId);
     if (!img) continue;
 
-    const { tanHalfX, tanHalfZ } = getCameraHalfFovRatios(img);
-    const rxPerDy = (mark.u - 0.5) * 2 * tanHalfX;
-    const rzPerDy = (mark.v - 0.5) * 2 * tanHalfZ;
-    const rad = (img.kappaDeg * Math.PI) / 180;
-    const cosK = Math.cos(rad);
-    const sinK = Math.sin(rad);
-
-    const vx = rxPerDy * cosK - rzPerDy * sinK;
-    const vy = -1;
-    const vz = rxPerDy * sinK + rzPerDy * cosK;
-    const len = Math.hypot(vx, vy, vz);
-    if (len < 1e-9) continue;
-
+    const { tanHalfX, tanHalfZ } = getCameraHalfFovRatios(img, camera);
+    const ray = unprojectImageRay(mark.u, mark.v, img, tanHalfX, tanHalfZ, camera);
     rays.push({
       cx: img.localX,
       cy: img.localY,
       cz: img.localZ,
-      dx: vx / len,
-      dy: vy / len,
-      dz: vz / len,
+      dx: ray.dx,
+      dy: ray.dy,
+      dz: ray.dz,
     });
   }
 

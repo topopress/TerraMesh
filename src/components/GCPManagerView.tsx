@@ -19,6 +19,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type {
+  CameraIntrinsics,
   CRSDefinition,
   DroneImage,
   GCPImageMark,
@@ -56,6 +57,7 @@ interface GCPManagerViewProps {
   activeCRS: CRSDefinition;
   siteCalibration: LocalSiteCalibration;
   unitSystem: UnitSystem;
+  camera?: CameraIntrinsics;
 }
 
 type TileFilter = 'all' | 'unmarked' | 'marked';
@@ -867,6 +869,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
   activeCRS,
   siteCalibration,
   unitSystem,
+  camera,
 }) => {
   const activeGcp = useMemo(
     () => gcps.find((g) => g.id === selectedGcpId) ?? gcps[0] ?? null,
@@ -886,7 +889,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       for (const img of images) {
         if (
           g.marks.some((m) => m.imageId === img.id) ||
-          projectWorldToDroneImage(g.localX, g.localY, g.localZ, img) !== null
+          projectWorldToDroneImage(g.localX, g.localY, g.localZ, img, camera) !== null
         ) {
           count++;
         }
@@ -894,7 +897,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       map.set(g.id, count);
     }
     return map;
-  }, [gcps, images]);
+  }, [gcps, images, camera]);
 
   const [patchZoom, setPatchZoom] = useState(4.0);
   const [globalZoomVersion, setGlobalZoomVersion] = useState(0);
@@ -968,7 +971,8 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         activeGcp.localX,
         activeGcp.localY,
         activeGcp.localZ,
-        img
+        img,
+        camera
       );
       const mark = markByImageId.get(img.id) ?? null;
       const centerDist = predictedProj
@@ -982,7 +986,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       return allWithProj;
     }
     return overlapping;
-  }, [activeGcp, images, showAllProjectImages]);
+  }, [activeGcp, images, showAllProjectImages, camera]);
 
   const overlappingExactCount = useMemo(() => {
     if (!activeGcp) return 0;
@@ -1029,12 +1033,12 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       const targetImg = images.find((i) => i.id === imageId);
       if (!targetImg) return;
 
-      const pred = projectWorldToDroneImage(gcp.localX, gcp.localY, gcp.localZ, targetImg);
+      const pred = projectWorldToDroneImage(gcp.localX, gcp.localY, gcp.localZ, targetImg, camera);
       let reprojErrPx = 0.45;
       if (pred) {
         const duPx = (u - pred.u) * targetImg.width;
         const dvPx = (v - pred.v) * targetImg.height;
-        reprojErrPx = Number(Math.min(25, Math.hypot(duPx, dvPx) * 0.08).toFixed(2));
+        reprojErrPx = Number(Math.min(25, Math.hypot(duPx, dvPx)).toFixed(2));
       }
 
       const existingIdx = gcp.marks.findIndex((m) => m.imageId === imageId);
@@ -1344,9 +1348,9 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     return {
       img,
       mark: activeGcp.marks.find((m) => m.imageId === img.id) ?? null,
-      predictedProj: projectWorldToDroneImage(activeGcp.localX, activeGcp.localY, activeGcp.localZ, img),
+      predictedProj: projectWorldToDroneImage(activeGcp.localX, activeGcp.localY, activeGcp.localZ, img, camera),
     };
-  }, [fullFrameImageId, activeGcp, images]);
+  }, [fullFrameImageId, activeGcp, images, camera]);
 
   const gridClass =
     gridCols === 2
@@ -1359,20 +1363,20 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     const gcp = activeGcpRef.current;
     if (!gcp || gcp.marks.length < 2) return;
 
-    const estimated = triangulateGcpFromMarks(gcp.marks, images, gcp.localY);
+    const estimated = triangulateGcpFromMarks(gcp.marks, images, gcp.localY, camera);
     if (!estimated) return;
 
     // Recompute reprojection residuals against the updated triangulated 3D location
     const updatedMarks = gcp.marks.map((m) => {
       const img = images.find((i) => i.id === m.imageId);
       if (!img) return m;
-      const pred = projectWorldToDroneImage(estimated.localX, estimated.localY, estimated.localZ, img);
+      const pred = projectWorldToDroneImage(estimated.localX, estimated.localY, estimated.localZ, img, camera);
       if (!pred) return m;
       const duPx = (m.u - pred.u) * img.width;
       const dvPx = (m.v - pred.v) * img.height;
       return {
         ...m,
-        reprojectionErrorPx: Number(Math.min(25, Math.hypot(duPx, dvPx) * 0.08).toFixed(2)),
+        reprojectionErrorPx: Number(Math.min(25, Math.hypot(duPx, dvPx)).toFixed(2)),
       };
     });
 

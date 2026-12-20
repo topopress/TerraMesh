@@ -16,6 +16,7 @@ import type {
   CameraIntrinsics,
   ContourSettings,
   CRSDefinition,
+  DenseCloudOptions,
   DroneImage,
   GPUInfo,
   GroundControlPoint,
@@ -31,6 +32,7 @@ import type {
   UnitSystem,
   WorkspaceTab,
 } from './types/photogrammetry';
+import { DEFAULT_DENSE_CLOUD_OPTIONS } from './types/photogrammetry';
 import { CRS_CATALOG, DEFAULT_CRS } from './lib/geospatial/crsDatabase';
 import { parseJpegExif } from './lib/geospatial/exifParser';
 import { buildEmptyTerrainDataset } from './lib/geospatial/terrainEngine';
@@ -154,6 +156,9 @@ export default function App() {
   const [runningStep, setRunningStep] = useState<ProcessingStepKey | null>(null);
   const [progressPct, setProgressPct] = useState(0);
   const [statusDetail, setStatusDetail] = useState('');
+  const [denseCloudOptions, setDenseCloudOptions] = useState<DenseCloudOptions>(() => ({
+    ...DEFAULT_DENSE_CLOUD_OPTIONS,
+  }));
   const cancelProcessRef = useRef(false);
 
   // Geospatial Project Data
@@ -340,7 +345,8 @@ export default function App() {
             currentGcps,
             currentCam,
             projectTemplate,
-            stepCallbacks
+            stepCallbacks,
+            denseCloudOptions
           );
           if (cancelProcessRef.current) break;
 
@@ -1125,6 +1131,7 @@ export default function App() {
               activeCRS={activeCRS}
               siteCalibration={siteCalibration}
               unitSystem={unitSystem}
+              camera={camera}
             />
           )}
 
@@ -1178,6 +1185,8 @@ export default function App() {
         progressPct={progressPct}
         statusDetail={statusDetail}
         gpuInfo={gpuInfo}
+        denseCloudOptions={denseCloudOptions}
+        onChangeDenseCloudOptions={setDenseCloudOptions}
         onStartProcessing={() => executeSelectedSteps()}
         onStopProcessing={() => {
           cancelProcessRef.current = true;

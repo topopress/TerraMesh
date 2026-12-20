@@ -242,6 +242,22 @@ export interface StepCompletion {
 
 export type ProcessingTemplateId = '3d_maps' | '3d_models' | 'rapid' | 'ag_ortho';
 
+export interface DenseCloudOptions {
+  imageScale: 1 | 0.5 | 0.25; // Pix4D Image Scale (1 = Original, 0.5 = Half [Default], 0.25 = Quarter)
+  multiscale: boolean; // Coarse-to-fine pyramid depth initialization
+  minMatches: 2 | 3 | 4 | 5 | 6; // Minimum number of agreeing views (Pix4D default = 3)
+  matchingWindow: 7 | 9; // Correlation window size (7x7 nadir default, 9x9 oblique)
+  noiseFiltering: 'mild' | 'standard' | 'strict'; // Depth-map + 3D SOR noise filtering strength
+}
+
+export const DEFAULT_DENSE_CLOUD_OPTIONS: DenseCloudOptions = {
+  imageScale: 0.5,
+  multiscale: true,
+  minMatches: 3,
+  matchingWindow: 7,
+  noiseFiltering: 'standard',
+};
+
 export interface ProjectSummary {
   id: string;
   name: string;

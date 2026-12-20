@@ -36,6 +36,7 @@ import { localToWGS84, METERS_TO_US_FT, projectWGS84ToCRS } from '../lib/geospat
 import { computeMeasurementMetrics } from '../lib/geospatial/measurements';
 import { hypsometricColor, renderOrthomosaicCanvas, sampleTerrainElevation } from '../lib/geospatial/terrainEngine';
 import { triggerFileDownload } from '../lib/exporters/orthoExporter';
+import { buildWorldToCamMatrix } from '../lib/photogrammetry/sfmMath';
 
 export interface RayCloudLayersState {
   cameras: boolean;
@@ -704,10 +705,19 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       opacity: 0.6,
     });
 
+    const rotMat4 = new THREE.Matrix4();
     for (const img of images) {
       const rig = new THREE.Group();
       rig.position.set(img.localX, img.localY, img.localZ);
-      rig.rotation.y = (-img.kappaDeg * Math.PI) / 180;
+      // Full 6-DoF orientation: R_rig = R_w2c^T * R_nadir maps local (Right, -Optical, Down) into world frame
+      const R = buildWorldToCamMatrix(img.omegaDeg, img.phiDeg, img.kappaDeg);
+      rotMat4.set(
+        R[0], -R[6], R[3], 0,
+        R[1], -R[7], R[4], 0,
+        R[2], -R[8], R[5], 0,
+        0, 0, 0, 1
+      );
+      rig.quaternion.setFromRotationMatrix(rotMat4);
 
       const body = new THREE.Mesh(bodyGeom, bodyMat);
       const lens = new THREE.Mesh(lensGeom, lensMat);
