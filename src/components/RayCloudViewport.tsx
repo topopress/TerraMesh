@@ -48,6 +48,15 @@ import {
   sampleTerrainElevation,
   triangulateGcpFromMarks,
 } from '../lib/geospatial/terrainEngine';
+import {
+  applyInfiniteCursorZoom,
+  applyPivotOrbit,
+  buildPointSpatialGrid,
+  pickMeshVertexFast,
+  pickPointInSpatialGrid,
+  type PickHit,
+  type PointSpatialGrid,
+} from '../lib/photogrammetry/rayCloudPicker';
 import { triggerFileDownload } from '../lib/exporters/orthoExporter';
 import { buildWorldToCamMatrix } from '../lib/photogrammetry/sfmMath';
 
@@ -294,6 +303,9 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
   const disabledIndicesRef = useRef<Int32Array>(new Int32Array(0));
   const activeBaseColorsRef = useRef<Uint8Array>(new Uint8Array(0));
   const disabledBaseColorsRef = useRef<Uint8Array>(new Uint8Array(0));
+  const activeCloudGridRef = useRef<PointSpatialGrid | null>(null);
+  const disabledCloudGridRef = useRef<PointSpatialGrid | null>(null);
+  const tiePointsGridRef = useRef<PointSpatialGrid | null>(null);
 
   const measureModeRef = useRef<MeasurementMode>(measureMode);
   measureModeRef.current = measureMode;
@@ -494,14 +506,77 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     hoverMarker.visible = false;
     scene.add(hoverMarker);
 
+    // Screen-size-invariant 3D cursor highlight reticle for picked point cloud point / model vertex
+    const pickDotGeom = new THREE.SphereGeometry(0.44, 14, 14);
+    const pickDotMat = new THREE.MeshBasicMaterial({
+      color: '#2dd4bf',
+      depthTest: false,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const pickRingGeom = new THREE.RingGeometry(0.82, 1.24, 24);
+    const pickRingMat = new THREE.MeshBasicMaterial({
+      color: '#2dd4bf',
+      side: THREE.DoubleSide,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.9,
+    });
+    const pickHighlightGroup = new THREE.Group();
+    const pickDotMesh = new THREE.Mesh(pickDotGeom, pickDotMat);
+    const pickRingMesh = new THREE.Mesh(pickRingGeom, pickRingMat);
+    pickDotMesh.renderOrder = 26;
+    pickRingMesh.renderOrder = 25;
+    pickHighlightGroup.add(pickDotMesh, pickRingMesh);
+    pickHighlightGroup.visible = false;
+    scene.add(pickHighlightGroup);
+
+    const setHighlightVisual = (pos: THREE.Vector3 | null, activePivotMode = false) => {
+      if (!pos) {
+        pickHighlightGroup.visible = false;
+        return;
+      }
+      pickHighlightGroup.position.copy(pos);
+      const col = activePivotMode ? '#f59e0b' : '#2dd4bf';
+      pickDotMat.color.set(col);
+      pickRingMat.color.set(col);
+      pickHighlightGroup.visible = true;
+    };
+
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.07;
-    controls.maxPolarAngle = Math.PI * 0.495;
-    controls.minDistance = 4;
-    controls.maxDistance = Math.max(600, initSpan * 4.5);
+    controls.maxPolarAngle = Math.PI - 0.02;
+    controls.minDistance = 0.001;
+    controls.maxDistance = Infinity;
+    controls.enableZoom = false; // Handled by custom infinite cursor-centered zoom (wheel + right-drag)
+    controls.mouseButtons = {
+      LEFT: THREE.MOUSE.ROTATE,
+      MIDDLE: THREE.MOUSE.PAN,
+      RIGHT: null as unknown as THREE.MOUSE,
+    };
     controls.target.set(0, 2, 0);
     controls.update();
+
+    const syncDynamicClipPlanes = (focusDistHint?: number) => {
+      const targetDist = camera.position.distanceTo(controls.target);
+      const refDist =
+        focusDistHint !== undefined && Number.isFinite(focusDistHint)
+          ? Math.min(targetDist, focusDistHint)
+          : targetDist;
+      const t = terrainRef.current;
+      const span = Math.max(80, t.widthM, t.depthM);
+      const nextNear = Math.max(0.005, Math.min(0.5, refDist * 0.01));
+      const nextFar = Math.max(8000, refDist * 40, span * 25);
+      if (
+        Math.abs(nextNear - camera.near) > camera.near * 0.05 ||
+        Math.abs(nextFar - camera.far) > camera.far * 0.1
+      ) {
+        camera.near = nextNear;
+        camera.far = nextFar;
+        camera.updateProjectionMatrix();
+      }
+    };
 
     let frameId = 0;
     let renderBusy = false;
@@ -553,9 +628,22 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
           }
         }
 
-        const damped = controls.update();
-        if (damped && controls.enableDamping) {
-          needsMore = true;
+        if (controls.enabled) {
+          const damped = controls.update();
+          if (damped && controls.enableDamping) {
+            needsMore = true;
+          }
+        }
+
+        // Keep cursor highlight reticle crisp & ~9px regardless of zoom distance
+        if (pickHighlightGroup.visible) {
+          const dist = Math.max(0.01, camera.position.distanceTo(pickHighlightGroup.position));
+          const vpH = Math.max(200, renderer.domElement.clientHeight);
+          const worldPerPx =
+            (2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5))) / vpH;
+          const reticleRadius = Math.max(0.001, worldPerPx * 7.5);
+          pickHighlightGroup.scale.setScalar(reticleRadius);
+          pickHighlightGroup.quaternion.copy(camera.quaternion);
         }
 
         renderer.render(scene, camera);
@@ -576,6 +664,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
         camera.position.copy(_targetPos);
         controls.target.copy(_targetLook);
         controls.update();
+        syncDynamicClipPlanes();
         isFlying = false;
       } else {
         isFlying = true;
@@ -587,6 +676,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       isFlying = false;
     });
     controls.addEventListener('change', () => {
+      syncDynamicClipPlanes();
       requestRender();
     });
 
@@ -595,6 +685,118 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const pointerNdc = new THREE.Vector2();
     let pointerDownPos = { x: 0, y: 0 };
     let lastMoveRaycast = 0;
+
+    // Active custom navigation states (infinite cursor-centered zoom + highlighted-point pivot orbit)
+    let rightZoomActive = false;
+    let rightZoomPointerId = -1;
+    let rightZoomAnchor = new THREE.Vector3();
+    let rightZoomRayDir = new THREE.Vector3();
+    let pivotOrbitActive = false;
+    let pivotOrbitPointerId = -1;
+    let pivotOrbitMoved = false;
+    let activePivot = new THREE.Vector3();
+    let prevDragPos = { x: 0, y: 0 };
+    let lastCursorHit: PickHit | null = null;
+
+    const getCursorRay = (
+      clientX: number,
+      clientY: number
+    ): { origin: THREE.Vector3; dir: THREE.Vector3; lx: number; ly: number; w: number; h: number } => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      const lx = clientX - rect.left;
+      const ly = clientY - rect.top;
+      const w = Math.max(1, rect.width);
+      const h = Math.max(1, rect.height);
+      pointerNdc.x = (lx / w) * 2 - 1;
+      pointerNdc.y = -(ly / h) * 2 + 1;
+      camera.updateMatrixWorld();
+      raycaster.setFromCamera(pointerNdc, camera);
+      return {
+        origin: raycaster.ray.origin.clone(),
+        dir: raycaster.ray.direction.clone(),
+        lx,
+        ly,
+        w,
+        h,
+      };
+    };
+
+    const pickHighlightedUnderCursor = (clientX: number, clientY: number): PickHit | null => {
+      const anyPointCloudVisible =
+        pointCloudObj.visible || disabledCloudObj.visible || tiePointsObj.visible;
+      const meshVisible = terrainMesh.visible;
+      if (!anyPointCloudVisible && !meshVisible) return null;
+
+      const { origin, dir, lx, ly, w, h } = getCursorRay(clientX, clientY);
+
+      let bestPointHit: PickHit | null = null;
+      if (pointCloudObj.visible && activeCloudGridRef.current) {
+        bestPointHit = pickPointInSpatialGrid(
+          activeCloudGridRef.current,
+          origin,
+          dir,
+          camera,
+          lx,
+          ly,
+          w,
+          h,
+          'point_cloud',
+          16
+        );
+      }
+      if (disabledCloudObj.visible && disabledCloudGridRef.current) {
+        const disHit = pickPointInSpatialGrid(
+          disabledCloudGridRef.current,
+          origin,
+          dir,
+          camera,
+          lx,
+          ly,
+          w,
+          h,
+          'point_cloud',
+          16
+        );
+        if (disHit && (!bestPointHit || disHit.camDist < bestPointHit.camDist)) {
+          bestPointHit = disHit;
+        }
+      }
+      if (tiePointsObj.visible && tiePointsGridRef.current && !bestPointHit) {
+        bestPointHit = pickPointInSpatialGrid(
+          tiePointsGridRef.current,
+          origin,
+          dir,
+          camera,
+          lx,
+          ly,
+          w,
+          h,
+          'tie_points',
+          18
+        );
+      }
+
+      let meshHit: PickHit | null = null;
+      if (meshVisible) {
+        meshHit = pickMeshVertexFast(origin, dir, terrainRef.current);
+      }
+
+      if (bestPointHit && meshHit) {
+        return bestPointHit.camDist <= meshHit.camDist * 1.03 ? bestPointHit : meshHit;
+      }
+      return bestPointHit ?? meshHit;
+    };
+
+    const getFallbackZoomAnchor = (origin: THREE.Vector3, dir: THREE.Vector3): THREE.Vector3 => {
+      const targetDist = Math.max(0.5, camera.position.distanceTo(controls.target));
+      if (Math.abs(dir.y) > 1e-4) {
+        const tPlane = (controls.target.y - origin.y) / dir.y;
+        if (tPlane > 0.05 && tPlane < targetDist * 4.5) {
+          return origin.clone().addScaledVector(dir, tPlane);
+        }
+      }
+      return origin.clone().addScaledVector(dir, targetDist);
+    };
 
     const getTerrainHit = (ev: PointerEvent | MouseEvent): SurveyPoint3D | null => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -611,6 +813,55 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
     const onPointerMove = (ev: PointerEvent) => {
       const editTool = cloudEditToolRef.current;
+
+      // Active Right-Button Infinite Zoom Drag
+      if (rightZoomActive) {
+        const dy = ev.clientY - prevDragPos.y;
+        prevDragPos = { x: ev.clientX, y: ev.clientY };
+        if (dy !== 0) {
+          isFlying = false;
+          const zoomFactor = Math.exp(dy * 0.0085);
+          applyInfiniteCursorZoom(
+            camera.position,
+            controls.target,
+            rightZoomAnchor,
+            rightZoomRayDir,
+            zoomFactor
+          );
+          camera.lookAt(controls.target);
+          syncDynamicClipPlanes(camera.position.distanceTo(rightZoomAnchor));
+          requestRender();
+        }
+        return;
+      }
+
+      // Active Left-Button Pivot Orbit around Highlighted Point / Model Vertex
+      if (pivotOrbitActive) {
+        const dx = ev.clientX - prevDragPos.x;
+        const dy = ev.clientY - prevDragPos.y;
+        const totalDrag = Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y);
+        const minThreshold =
+          measureModeRef.current !== 'orbit' || editTool === 'polygon' ? 3 : 0;
+        if (totalDrag > minThreshold) {
+          pivotOrbitMoved = true;
+          isFlying = false;
+          const rotateSpeed = (2 * Math.PI) / Math.max(420, renderer.domElement.clientHeight);
+          applyPivotOrbit(
+            camera.position,
+            controls.target,
+            activePivot,
+            -dx * rotateSpeed,
+            -dy * rotateSpeed
+          );
+          camera.lookAt(controls.target);
+          syncDynamicClipPlanes(camera.position.distanceTo(activePivot));
+          setHighlightVisual(activePivot, true);
+          requestRender();
+        }
+        prevDragPos = { x: ev.clientX, y: ev.clientY };
+        return;
+      }
+
       if (editTool === 'polygon' || editTool === 'box') {
         const rect = renderer.domElement.getBoundingClientRect();
         const lx = ev.clientX - rect.left;
@@ -623,33 +874,138 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
         return;
       }
 
+      // Don't re-pick while middle-mouse panning or OrbitControls dragging
+      if (ev.buttons !== 0) return;
+
       const now = performance.now();
-      if (now - lastMoveRaycast < 45) return;
+      if (now - lastMoveRaycast < 32) return;
       lastMoveRaycast = now;
-      if (!terrainMesh.visible) return;
-      const hit = getTerrainHit(ev);
+
+      const hit = pickHighlightedUnderCursor(ev.clientX, ev.clientY);
+      lastCursorHit = hit;
+
       if (hit) {
-        setHoverPoint(hit);
-        hoverMarker.position.set(hit.x, hit.y + 0.35, hit.z);
-        hoverMarker.visible = measureModeRef.current !== 'orbit';
+        setHoverPoint({ x: hit.point.x, y: hit.point.y, z: hit.point.z });
+        if (measureModeRef.current !== 'orbit' && terrainMesh.visible) {
+          hoverMarker.position.set(hit.point.x, hit.point.y + 0.35, hit.point.z);
+          hoverMarker.visible = true;
+          setHighlightVisual(null);
+        } else {
+          hoverMarker.visible = false;
+          setHighlightVisual(hit.point, false);
+        }
         requestRender();
-      } else if (hoverMarker.visible) {
-        hoverMarker.visible = false;
-        requestRender();
+      } else {
+        let changed = false;
+        if (hoverMarker.visible) {
+          hoverMarker.visible = false;
+          changed = true;
+        }
+        if (pickHighlightGroup.visible) {
+          setHighlightVisual(null);
+          changed = true;
+        }
+        if (changed) requestRender();
       }
     };
 
     const onPointerDown = (ev: PointerEvent) => {
       pointerDownPos = { x: ev.clientX, y: ev.clientY };
+      prevDragPos = { x: ev.clientX, y: ev.clientY };
+      isFlying = false;
+
       if (cloudEditToolRef.current === 'box' && ev.button === 0) {
         const rect = renderer.domElement.getBoundingClientRect();
         const lx = ev.clientX - rect.left;
         const ly = ev.clientY - rect.top;
         setBoxDragPx({ x0: lx, y0: ly, x1: lx, y1: ly });
+        return;
+      }
+
+      // Right Mouse Button -> Infinite Cursor-Centered Zoom Drag
+      if (ev.button === 2) {
+        ev.stopImmediatePropagation();
+        const { origin, dir } = getCursorRay(ev.clientX, ev.clientY);
+        const hit = pickHighlightedUnderCursor(ev.clientX, ev.clientY);
+        lastCursorHit = hit;
+        rightZoomAnchor.copy(hit ? hit.point : getFallbackZoomAnchor(origin, dir));
+        rightZoomRayDir.copy(dir);
+        rightZoomActive = true;
+        rightZoomPointerId = ev.pointerId;
+        controls.enabled = false;
+        try {
+          renderer.domElement.setPointerCapture(ev.pointerId);
+        } catch {
+          // Ignore capture errors
+        }
+        if (hit) {
+          setHighlightVisual(hit.point, true);
+          requestRender();
+        }
+        return;
+      }
+
+      // Left Mouse Button -> Orbit using highlighted point/model vertex as 3D pivot
+      if (ev.button === 0 && cloudEditToolRef.current !== 'box') {
+        const hit = pickHighlightedUnderCursor(ev.clientX, ev.clientY);
+        lastCursorHit = hit;
+        if (hit) {
+          ev.stopImmediatePropagation();
+          activePivot.copy(hit.point);
+          pivotOrbitActive = true;
+          pivotOrbitPointerId = ev.pointerId;
+          pivotOrbitMoved = false;
+          controls.enabled = false;
+          try {
+            renderer.domElement.setPointerCapture(ev.pointerId);
+          } catch {
+            // Ignore capture errors
+          }
+          setHighlightVisual(hit.point, true);
+          requestRender();
+        }
+      }
+    };
+
+    const finishCustomDrag = (pointerId: number) => {
+      let ended = false;
+      if (rightZoomActive && (pointerId < 0 || pointerId === rightZoomPointerId)) {
+        rightZoomActive = false;
+        rightZoomPointerId = -1;
+        ended = true;
+      }
+      if (pivotOrbitActive && (pointerId < 0 || pointerId === pivotOrbitPointerId)) {
+        pivotOrbitActive = false;
+        pivotOrbitPointerId = -1;
+        ended = true;
+      }
+      if (ended) {
+        if (pointerId >= 0) {
+          try {
+            if (renderer.domElement.hasPointerCapture(pointerId)) {
+              renderer.domElement.releasePointerCapture(pointerId);
+            }
+          } catch {
+            // Ignore release errors
+          }
+        }
+        controls.enabled = true;
+        controls.update();
+        if (lastCursorHit) {
+          setHighlightVisual(lastCursorHit.point, false);
+        } else {
+          setHighlightVisual(null);
+        }
+        requestRender();
       }
     };
 
     const onPointerUp = (ev: PointerEvent) => {
+      const wasRightZoom = rightZoomActive && ev.pointerId === rightZoomPointerId;
+      const wasPivotMoved = pivotOrbitActive && pivotOrbitMoved;
+      finishCustomDrag(ev.pointerId);
+      if (wasRightZoom || wasPivotMoved) return;
+
       const editTool = cloudEditToolRef.current;
       if (editTool === 'box' && ev.button === 0 && boxDragRef.current) {
         const b = boxDragRef.current;
@@ -690,6 +1046,30 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       }
     };
 
+    const onPointerCancel = (ev: PointerEvent) => {
+      finishCustomDrag(ev.pointerId);
+    };
+
+    const onWheel = (ev: WheelEvent) => {
+      ev.preventDefault();
+      isFlying = false;
+      const { origin, dir } = getCursorRay(ev.clientX, ev.clientY);
+      const hit = pickHighlightedUnderCursor(ev.clientX, ev.clientY);
+      lastCursorHit = hit;
+      const anchor = hit ? hit.point : getFallbackZoomAnchor(origin, dir);
+      const clampedDy = Math.max(-160, Math.min(160, ev.deltaY));
+      const zoomFactor = Math.exp(clampedDy * 0.002);
+
+      applyInfiniteCursorZoom(camera.position, controls.target, anchor, dir, zoomFactor);
+      camera.lookAt(controls.target);
+      syncDynamicClipPlanes(camera.position.distanceTo(anchor));
+      if (hit) {
+        setHighlightVisual(hit.point, false);
+        setHoverPoint({ x: hit.point.x, y: hit.point.y, z: hit.point.z });
+      }
+      requestRender();
+    };
+
     const onDoubleClick = () => {
       if (cloudEditToolRef.current === 'polygon' && lassoPolyRef.current.length >= 3) {
         commitPolygonSelectionRef.current();
@@ -697,17 +1077,32 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     };
 
     const onContextMenu = (ev: MouseEvent) => {
-      if (cloudEditToolRef.current === 'polygon' && lassoPolyRef.current.length >= 3) {
-        ev.preventDefault();
+      ev.preventDefault();
+      const dragDist = Math.hypot(ev.clientX - pointerDownPos.x, ev.clientY - pointerDownPos.y);
+      if (
+        dragDist <= 5 &&
+        cloudEditToolRef.current === 'polygon' &&
+        lassoPolyRef.current.length >= 3
+      ) {
         commitPolygonSelectionRef.current();
       }
     };
 
+    // Prevent browser/Windows middle-click autoscroll icon while dragging Middle Mouse to Pan
+    const onMouseDown = (ev: MouseEvent) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+      }
+    };
+
     renderer.domElement.addEventListener('pointermove', onPointerMove);
-    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerdown', onPointerDown, true);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerCancel);
+    renderer.domElement.addEventListener('wheel', onWheel, { passive: false });
     renderer.domElement.addEventListener('dblclick', onDoubleClick);
     renderer.domElement.addEventListener('contextmenu', onContextMenu);
+    renderer.domElement.addEventListener('mousedown', onMouseDown);
 
     const resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -755,14 +1150,21 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       clearTimeout(frameId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
-      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown, true);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
+      renderer.domElement.removeEventListener('wheel', onWheel);
       renderer.domElement.removeEventListener('dblclick', onDoubleClick);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
+      renderer.domElement.removeEventListener('mousedown', onMouseDown);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
       disposeGroupDeep(gcpsGroup);
+      pickDotGeom.dispose();
+      pickDotMat.dispose();
+      pickRingGeom.dispose();
+      pickRingMat.dispose();
       terrainGeom.dispose();
       terrainMat.dispose();
       orthoTexture.dispose();
@@ -790,8 +1192,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const gridScale = Math.max(0.5, (span * 1.45) / 160);
     refs.gridHelper.scale.set(gridScale, 1, gridScale);
     refs.gridHelper.position.y = Math.min(-0.5, terrain.minElevM - 2.0);
-    refs.controls.maxDistance = Math.max(600, span * 4.5);
-    refs.camera.far = Math.max(2500, span * 12);
+    refs.controls.maxDistance = Infinity;
+    refs.camera.far = Math.max(8000, span * 25);
     refs.camera.updateProjectionMatrix();
     if (refs.keyLight.castShadow) {
       const halfBound = Math.max(120, span * 0.72);
@@ -850,6 +1252,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     }
     tieGeom.setAttribute('color', new THREE.BufferAttribute(tieNormCols, 3));
     tieGeom.computeBoundingSphere();
+    tiePointsGridRef.current =
+      terrain.tiePointCount > 0 ? buildPointSpatialGrid(terrain.tiePointPositions, 120_000, 48) : null;
     (refs.tiePointsObj.material as THREE.PointsMaterial).size =
       Math.max(0.8, Math.min(3.5, span * 0.01)) * pointSizeScaleRef.current;
 
@@ -991,6 +1395,12 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     disGeom.setAttribute('color', new THREE.BufferAttribute(finalDisabledCol, 3, true));
     disGeom.computeBoundingSphere();
     (refs.disabledCloudObj.material as THREE.PointsMaterial).size = ptSize * 1.1;
+
+    // Build fast 64x64 XZ spatial pick indices for cursor highlight, zoom-to-point, and pivot orbit
+    activeCloudGridRef.current =
+      ai > 0 ? buildPointSpatialGrid(finalActivePos, 400_000, 64) : null;
+    disabledCloudGridRef.current =
+      di > 0 ? buildPointSpatialGrid(finalDisabledPos, 150_000, 64) : null;
 
     refs.requestRender();
   }, [terrain, shadingMode]);
