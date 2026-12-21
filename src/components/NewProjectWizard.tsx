@@ -29,8 +29,11 @@ import {
 } from '../lib/geospatial/crsDatabase';
 import {
   CAMERA_PRESETS,
+  CAMERA_PRESET_CATEGORIES,
+  CUSTOM_CAMERA_ID,
   DEFAULT_ROLLING_SHUTTER,
   evaluateRollingShutterShift,
+  matchCameraPresetFromExif,
 } from '../lib/geospatial/cameraCalibration';
 import { parseJpegExif } from '../lib/geospatial/exifParser';
 import { computeFlightLocalLayout } from '../lib/photogrammetry/sfmEngine';
@@ -98,36 +101,12 @@ function sanitizeFolderName(name: string): string {
 }
 
 function matchCameraPresetFromImage(img: DroneImage): CameraIntrinsics {
-  const modelStr = (img.cameraModel || '').toLowerCase();
-  let matched = CAMERA_PRESETS[0];
-
-  if (modelStr.includes('p1') || modelStr.includes('zenmuse')) {
-    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_p1_35') || matched;
-  } else if (modelStr.includes('fc6310') || modelStr.includes('phantom')) {
-    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_p4p') || matched;
-  } else if (modelStr.includes('mini') || modelStr.includes('fc8482')) {
-    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_mini4pro') || matched;
-  } else if (modelStr.includes('autel') || modelStr.includes('evo') || modelStr.includes('xt705')) {
-    matched = CAMERA_PRESETS.find((c) => c.id === 'autel_evo2pro') || matched;
-  } else if (modelStr.includes('m3e') || modelStr.includes('mavic 3')) {
-    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_m3e') || matched;
-  }
-
-  const w = img.width || matched.imageWidthPx;
-  const h = img.height || matched.imageHeightPx;
-  const focalMm = img.focalLengthMm && img.focalLengthMm > 1 ? img.focalLengthMm : matched.focalLengthMm;
-  const sensorW = matched.sensorWidthMm;
-  const focalPx = Number(((focalMm / sensorW) * w).toFixed(2));
-
-  return {
-    ...matched,
-    imageWidthPx: w,
-    imageHeightPx: h,
-    focalLengthMm: Number(focalMm.toFixed(3)),
-    focalLengthPx: focalPx,
-    cxPx: Number((w * 0.5).toFixed(1)),
-    cyPx: Number((h * 0.5).toFixed(1)),
-  };
+  return matchCameraPresetFromExif(
+    img.cameraModel,
+    img.width,
+    img.height,
+    img.focalLengthMm
+  );
 }
 
 export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, onFinish }) => {
@@ -351,6 +330,36 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
     if (!preset) return;
     setCameraUserEdited(true);
     const refImg = images[0];
+
+    if (presetId === CUSTOM_CAMERA_ID) {
+      const w = refImg?.width || camera.imageWidthPx || preset.imageWidthPx;
+      const h = refImg?.height || camera.imageHeightPx || preset.imageHeightPx;
+      const sw = camera.sensorWidthMm > 0 ? camera.sensorWidthMm : preset.sensorWidthMm;
+      const sh = camera.sensorHeightMm > 0 ? camera.sensorHeightMm : preset.sensorHeightMm;
+      const focalMm =
+        refImg?.focalLengthMm && refImg.focalLengthMm > 1
+          ? Number(refImg.focalLengthMm.toFixed(3))
+          : camera.focalLengthMm > 0
+            ? camera.focalLengthMm
+            : preset.focalLengthMm;
+      const focalPx = Number(((focalMm / sw) * w).toFixed(2));
+      setCamera({
+        ...camera,
+        id: CUSTOM_CAMERA_ID,
+        name: camera.id === CUSTOM_CAMERA_ID ? camera.name : 'Custom Camera',
+        model: camera.id === CUSTOM_CAMERA_ID ? camera.model : 'Custom',
+        sensorWidthMm: sw,
+        sensorHeightMm: sh,
+        imageWidthPx: w,
+        imageHeightPx: h,
+        focalLengthMm: focalMm,
+        focalLengthPx: focalPx,
+        cxPx: Number((w * 0.5).toFixed(1)),
+        cyPx: Number((h * 0.5).toFixed(1)),
+      });
+      return;
+    }
+
     const w = refImg?.width || preset.imageWidthPx;
     const h = refImg?.height || preset.imageHeightPx;
     const focalPx = Number(((preset.focalLengthMm / preset.sensorWidthMm) * w).toFixed(2));
@@ -845,23 +854,81 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                   </div>
 
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      Drone Camera Model Preset
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] text-slate-400">
+                        Drone Camera Model Preset ({CAMERA_PRESETS.length - 1} models + Custom)
+                      </label>
+                      {camera.id !== CUSTOM_CAMERA_ID && (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectCameraPreset(CUSTOM_CAMERA_ID)}
+                          className="text-[11px] text-amber-400 hover:text-amber-300 transition-colors"
+                        >
+                          Switch to Custom
+                        </button>
+                      )}
+                    </div>
                     <select
                       value={camera.id}
                       onChange={(e) => handleSelectCameraPreset(e.target.value)}
                       className="w-full px-3 py-2 rounded bg-[#141a23] border border-white/12 text-slate-100 focus:outline-none focus:border-amber-500"
                     >
-                      {CAMERA_PRESETS.map((preset) => (
-                        <option key={preset.id} value={preset.id}>
-                          {preset.name} ({preset.shutterModel === 'global' ? 'Global' : 'Rolling'})
-                        </option>
-                      ))}
+                      {CAMERA_PRESET_CATEGORIES.map((category) => {
+                        const items = CAMERA_PRESETS.filter((p) => p.category === category);
+                        if (items.length === 0) return null;
+                        return (
+                          <optgroup key={category} label={category}>
+                            {items.map((preset) => (
+                              <option key={preset.id} value={preset.id}>
+                                {preset.id === CUSTOM_CAMERA_ID
+                                  ? preset.name
+                                  : `${preset.name} (${preset.shutterModel === 'global' ? 'Global' : 'Rolling'})`}
+                              </option>
+                            ))}
+                          </optgroup>
+                        );
+                      })}
                     </select>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5 font-mono tabular-nums">
+                  {camera.id === CUSTOM_CAMERA_ID && (
+                    <div className="p-2.5 rounded bg-amber-500/8 border border-amber-500/25 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-semibold text-amber-300">
+                          Custom Camera Parameters
+                        </span>
+                        <span className="text-slate-400 font-mono">
+                          f={camera.focalLengthPx.toFixed(1)} px ·{' '}
+                          {camera.imageWidthPx > 0
+                            ? ((camera.sensorWidthMm / camera.imageWidthPx) * 1000).toFixed(2)
+                            : '0.00'}{' '}
+                          µm/px
+                        </span>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          Custom Camera Name
+                        </label>
+                        <input
+                          type="text"
+                          value={camera.name}
+                          onChange={(e) => {
+                            setCameraUserEdited(true);
+                            const name = e.target.value;
+                            setCamera((prev) => ({
+                              ...prev,
+                              name,
+                              model: name.trim() || 'Custom',
+                            }));
+                          }}
+                          placeholder="e.g. Sony A7R V 24mm"
+                          className="w-full px-2.5 py-1.5 rounded bg-[#141a23] border border-white/12 text-slate-100 focus:outline-none focus:border-amber-500"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
                     <div>
                       <label className="block font-sans text-[11px] text-slate-400 mb-1">
                         Focal Length (mm)
@@ -877,10 +944,12 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                           setCamera((prev) => ({
                             ...prev,
                             focalLengthMm: fMm,
-                            focalLengthPx: Number(((fMm / prev.sensorWidthMm) * prev.imageWidthPx).toFixed(2)),
+                            focalLengthPx: Number(
+                              ((fMm / Math.max(0.1, prev.sensorWidthMm)) * prev.imageWidthPx).toFixed(2)
+                            ),
                           }));
                         }}
-                        className="w-full px-2.5 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
                       />
                     </div>
                     <div>
@@ -889,22 +958,130 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                       </label>
                       <input
                         type="number"
-                        step="0.1"
+                        step="0.01"
                         value={camera.sensorWidthMm}
                         onChange={(e) => {
                           const sw = parseFloat(e.target.value);
-                          if (!Number.isFinite(sw) || sw <= 1) return;
+                          if (!Number.isFinite(sw) || sw <= 0.1) return;
                           setCameraUserEdited(true);
                           setCamera((prev) => ({
                             ...prev,
                             sensorWidthMm: sw,
-                            focalLengthPx: Number(((prev.focalLengthMm / sw) * prev.imageWidthPx).toFixed(2)),
+                            focalLengthPx: Number(
+                              ((prev.focalLengthMm / sw) * prev.imageWidthPx).toFixed(2)
+                            ),
                           }));
                         }}
-                        className="w-full px-2.5 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Sensor Height (mm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={camera.sensorHeightMm}
+                        onChange={(e) => {
+                          const sh = parseFloat(e.target.value);
+                          if (!Number.isFinite(sh) || sh <= 0.1) return;
+                          setCameraUserEdited(true);
+                          setCamera((prev) => ({
+                            ...prev,
+                            sensorHeightMm: sh,
+                          }));
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
                       />
                     </div>
                   </div>
+
+                  {camera.id === CUSTOM_CAMERA_ID && (
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono tabular-nums">
+                      <div>
+                        <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                          Image Width (px)
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          min="100"
+                          value={camera.imageWidthPx}
+                          onChange={(e) => {
+                            const w = Math.round(parseFloat(e.target.value));
+                            if (!Number.isFinite(w) || w < 100) return;
+                            setCameraUserEdited(true);
+                            setCamera((prev) => ({
+                              ...prev,
+                              imageWidthPx: w,
+                              cxPx: Number((w * 0.5).toFixed(1)),
+                              focalLengthPx: Number(
+                                ((prev.focalLengthMm / Math.max(0.1, prev.sensorWidthMm)) * w).toFixed(2)
+                              ),
+                            }));
+                          }}
+                          className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                          Image Height (px)
+                        </label>
+                        <input
+                          type="number"
+                          step="1"
+                          min="100"
+                          value={camera.imageHeightPx}
+                          onChange={(e) => {
+                            const h = Math.round(parseFloat(e.target.value));
+                            if (!Number.isFinite(h) || h < 100) return;
+                            setCameraUserEdited(true);
+                            setCamera((prev) => ({
+                              ...prev,
+                              imageHeightPx: h,
+                              cyPx: Number((h * 0.5).toFixed(1)),
+                            }));
+                          }}
+                          className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                          Principal Cx (px)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={camera.cxPx}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            setCameraUserEdited(true);
+                            setCamera((prev) => ({ ...prev, cxPx: v }));
+                          }}
+                          className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                          Principal Cy (px)
+                        </label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={camera.cyPx}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (!Number.isFinite(v)) return;
+                            setCameraUserEdited(true);
+                            setCamera((prev) => ({ ...prev, cyPx: v }));
+                          }}
+                          className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   <div className="pt-1 border-t border-white/8">
                     <div className="text-[11px] text-slate-400 mb-2">

@@ -22,6 +22,8 @@ import {
 } from '../lib/geospatial/crsDatabase';
 import {
   CAMERA_PRESETS,
+  CAMERA_PRESET_CATEGORIES,
+  CUSTOM_CAMERA_ID,
   evaluateLensDistortion,
   evaluateRollingShutterShift,
   runAutoCameraCalibration,
@@ -124,8 +126,12 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
     ctx.strokeRect(pad, pad, gw, gh);
 
     // Crosshairs at principal point
-    const cx = pad + (camera.cxPx / camera.imageWidthPx) * gw;
-    const cy = pad + (camera.cyPx / camera.imageHeightPx) * gh;
+    const safeImgW = Math.max(1, camera.imageWidthPx);
+    const safeImgH = Math.max(1, camera.imageHeightPx);
+    const safeSensorW = Math.max(0.1, camera.sensorWidthMm);
+    const safeSensorH = Math.max(0.1, camera.sensorHeightMm);
+    const cx = pad + (camera.cxPx / safeImgW) * gw;
+    const cy = pad + (camera.cyPx / safeImgH) * gh;
     ctx.strokeStyle = 'rgba(255,255,255,0.1)';
     ctx.beginPath();
     ctx.moveTo(cx, pad);
@@ -142,7 +148,7 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
         const u = c / (cols - 1);
         const v = r / (rows - 1);
         const xn = (u - 0.5) * 2;
-        const yn = (v - 0.5) * 2 * (camera.sensorHeightMm / camera.sensorWidthMm);
+        const yn = (v - 0.5) * 2 * (safeSensorH / safeSensorW);
 
         const dist = evaluateLensDistortion(xn, yn, camera);
         const rsShift = evaluateRollingShutterShift(v - 0.5, rollingShutter, camera, 68);
@@ -583,11 +589,41 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                 )}
 
                 <div className="space-y-2 text-xs">
-                  <label className="block text-[11px] text-slate-400">Drone Camera Sensor Profile</label>
+                  <div className="flex items-center justify-between">
+                    <label className="block text-[11px] text-slate-400">
+                      Drone Camera Model ({CAMERA_PRESETS.length - 1} presets + Custom)
+                    </label>
+                    {camera.id !== CUSTOM_CAMERA_ID && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeCamera({
+                            ...camera,
+                            id: CUSTOM_CAMERA_ID,
+                            name: 'Custom Camera',
+                            model: 'Custom',
+                          })
+                        }
+                        className="text-[11px] text-amber-400 hover:text-amber-300 transition-colors"
+                      >
+                        Customize Parameters
+                      </button>
+                    )}
+                  </div>
                   <select
                     value={camera.id}
                     onChange={(e) => {
-                      const found = CAMERA_PRESETS.find((c) => c.id === e.target.value);
+                      const selectedId = e.target.value;
+                      if (selectedId === CUSTOM_CAMERA_ID) {
+                        onChangeCamera({
+                          ...camera,
+                          id: CUSTOM_CAMERA_ID,
+                          name: camera.id === CUSTOM_CAMERA_ID ? camera.name : 'Custom Camera',
+                          model: camera.id === CUSTOM_CAMERA_ID ? camera.model : 'Custom',
+                        });
+                        return;
+                      }
+                      const found = CAMERA_PRESETS.find((c) => c.id === selectedId);
                       if (found) {
                         onChangeCamera(found);
                         onChangeRollingShutter({
@@ -599,12 +635,150 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                     }}
                     className="w-full px-3 py-2 rounded bg-[#0d1117] border border-white/10 text-slate-100"
                   >
-                    {CAMERA_PRESETS.map((preset) => (
-                      <option key={preset.id} value={preset.id}>
-                        {preset.name} ({preset.imageWidthPx}×{preset.imageHeightPx})
-                      </option>
-                    ))}
+                    {CAMERA_PRESET_CATEGORIES.map((category) => {
+                      const items = CAMERA_PRESETS.filter((p) => p.category === category);
+                      if (items.length === 0) return null;
+                      return (
+                        <optgroup key={category} label={category}>
+                          {items.map((preset) => (
+                            <option key={preset.id} value={preset.id}>
+                              {preset.id === CUSTOM_CAMERA_ID
+                                ? preset.name
+                                : `${preset.name} (${preset.imageWidthPx}×${preset.imageHeightPx})`}
+                            </option>
+                          ))}
+                        </optgroup>
+                      );
+                    })}
                   </select>
+                </div>
+
+                {camera.id === CUSTOM_CAMERA_ID && (
+                  <div className="p-3 rounded bg-amber-500/8 border border-amber-500/25 space-y-2 text-xs">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-semibold text-amber-300">
+                        Custom Camera Manual Configuration
+                      </span>
+                      <span className="font-mono text-slate-400">
+                        f={camera.focalLengthPx.toFixed(1)} px ·{' '}
+                        {camera.imageWidthPx > 0
+                          ? ((camera.sensorWidthMm / camera.imageWidthPx) * 1000).toFixed(2)
+                          : '0.00'}{' '}
+                        µm/px
+                      </span>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Custom Camera Name / Model
+                      </label>
+                      <input
+                        type="text"
+                        value={camera.name}
+                        onChange={(e) => {
+                          const name = e.target.value;
+                          onChangeCamera({
+                            ...camera,
+                            name,
+                            model: name.trim() || 'Custom',
+                          });
+                        }}
+                        placeholder="e.g. Sony A7R V 24mm"
+                        className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+                  <div>
+                    <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                      Sensor Width (mm)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={camera.sensorWidthMm}
+                      onChange={(e) => {
+                        const sw = parseFloat(e.target.value);
+                        if (!Number.isFinite(sw) || sw <= 0.1) return;
+                        onChangeCamera({
+                          ...camera,
+                          sensorWidthMm: sw,
+                          focalLengthPx: Number(
+                            ((camera.focalLengthMm / sw) * camera.imageWidthPx).toFixed(2)
+                          ),
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                      Sensor Height (mm)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={camera.sensorHeightMm}
+                      onChange={(e) => {
+                        const sh = parseFloat(e.target.value);
+                        if (!Number.isFinite(sh) || sh <= 0.1) return;
+                        onChangeCamera({
+                          ...camera,
+                          sensorHeightMm: sh,
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                      Image Width (px)
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="100"
+                      value={camera.imageWidthPx}
+                      onChange={(e) => {
+                        const iw = Math.round(parseFloat(e.target.value));
+                        if (!Number.isFinite(iw) || iw < 100) return;
+                        onChangeCamera({
+                          ...camera,
+                          imageWidthPx: iw,
+                          cxPx: Number((iw * 0.5).toFixed(1)),
+                          focalLengthPx: Number(
+                            (
+                              (camera.focalLengthMm / Math.max(0.1, camera.sensorWidthMm)) *
+                              iw
+                            ).toFixed(2)
+                          ),
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                      Image Height (px)
+                    </label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="100"
+                      value={camera.imageHeightPx}
+                      onChange={(e) => {
+                        const ih = Math.round(parseFloat(e.target.value));
+                        if (!Number.isFinite(ih) || ih < 100) return;
+                        onChangeCamera({
+                          ...camera,
+                          imageHeightPx: ih,
+                          cyPx: Number((ih * 0.5).toFixed(1)),
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
+                    />
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-2.5 text-xs font-mono tabular-nums">
@@ -615,11 +789,14 @@ export const CalibrationAndCRSView: React.FC<CalibrationAndCRSViewProps> = ({
                       step="0.01"
                       value={camera.focalLengthMm}
                       onChange={(e) => {
-                        const fl = parseFloat(e.target.value) || camera.focalLengthMm;
+                        const fl = parseFloat(e.target.value);
+                        if (!Number.isFinite(fl) || fl <= 0) return;
                         onChangeCamera({
                           ...camera,
                           focalLengthMm: fl,
-                          focalLengthPx: Number(((fl / camera.sensorWidthMm) * camera.imageWidthPx).toFixed(2)),
+                          focalLengthPx: Number(
+                            ((fl / Math.max(0.1, camera.sensorWidthMm)) * camera.imageWidthPx).toFixed(2)
+                          ),
                         });
                       }}
                       className="w-full px-2.5 py-1.5 rounded bg-[#0d1117] border border-white/10 text-slate-100"
