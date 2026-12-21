@@ -296,6 +296,72 @@ export async function runStep1InitialSfM(
   callbacks: StepProgressCallbacks = {},
   step1OptionsInput: Step1Options = DEFAULT_STEP1_OPTIONS
 ): Promise<Step1SfMResult> {
+  // Respect enabled/disabled image flags from Image Properties Editor
+  const enabledOrigIndices: number[] = [];
+  const enabledInput: DroneImage[] = [];
+  for (let i = 0; i < inputImages.length; i++) {
+    if (inputImages[i].enabled !== false) {
+      enabledOrigIndices.push(i);
+      enabledInput.push(inputImages[i]);
+    }
+  }
+  if (enabledInput.length !== inputImages.length) {
+    const subRes = await runStep1InitialSfMCore(
+      enabledInput,
+      prevTerrain,
+      inputGcps,
+      camera,
+      rollingShutter,
+      template,
+      callbacks,
+      step1OptionsInput
+    );
+    const mergedImages: DroneImage[] = inputImages.map((im) => ({
+      ...im,
+      calibrated: false,
+      keypointsCount: 0,
+    }));
+    for (let k = 0; k < enabledOrigIndices.length; k++) {
+      mergedImages[enabledOrigIndices[k]] = subRes.images[k];
+    }
+    const remappedTracks = subRes.terrain.tiePointTracks?.map((tr) => ({
+      ...tr,
+      obs: tr.obs.map((o) => ({
+        ...o,
+        imgIdx: enabledOrigIndices[o.imgIdx] ?? o.imgIdx,
+      })),
+    }));
+    return {
+      ...subRes,
+      images: mergedImages,
+      terrain: {
+        ...subRes.terrain,
+        tiePointTracks: remappedTracks,
+      },
+    };
+  }
+  return runStep1InitialSfMCore(
+    inputImages,
+    prevTerrain,
+    inputGcps,
+    camera,
+    rollingShutter,
+    template,
+    callbacks,
+    step1OptionsInput
+  );
+}
+
+async function runStep1InitialSfMCore(
+  inputImages: DroneImage[],
+  prevTerrain: TerrainDataset,
+  inputGcps: GroundControlPoint[],
+  camera: CameraIntrinsics,
+  rollingShutter: RollingShutterState,
+  template: ProcessingTemplateId,
+  callbacks: StepProgressCallbacks = {},
+  step1OptionsInput: Step1Options = DEFAULT_STEP1_OPTIONS
+): Promise<Step1SfMResult> {
   const { onProgress, isCancelled, pixelProvider } = callbacks;
   const s1Opts: Step1Options = { ...DEFAULT_STEP1_OPTIONS, ...step1OptionsInput };
 
@@ -1455,7 +1521,7 @@ export function recomputeGcpResiduals(
 
     for (const m of gcp.marks) {
       const idx = idxById.get(m.imageId);
-      if (idx === undefined) continue;
+      if (idx === undefined || images[idx].enabled === false) continue;
       validObs.push({ pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v });
     }
 
@@ -1552,7 +1618,7 @@ export function reoptimizeBundleWithGcps(
       ? buildIntrinsicsFromCamera(images[0], camera)
       : { fx: 0.72, fy: 0.96, cx: 0.5, cy: 0.5, k1: 0, k2: 0, aspect: 0.75 };
   const intrs: SolvedIntrinsics[] = images.map((im) => buildIntrinsicsFromCamera(im, camera));
-  const calibratedFlags = images.map((im) => im.calibrated);
+  const calibratedFlags = images.map((im) => im.enabled !== false && im.calibrated);
 
   let sceneGroundY = 0;
   if (terrain.tiePointCount >= 4) {
@@ -1564,6 +1630,36 @@ export function reoptimizeBundleWithGcps(
     ys.sort((a, b) => a - b);
     sceneGroundY = ys[Math.floor(ys.length / 2)] ?? 0;
   }
+
+  let meanAglRaw = 0;
+  let enabledCamCnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (images[i].enabled === false) continue;
+    meanAglRaw += Math.max(10, poses[i].cy - sceneGroundY);
+    enabledCamCnt++;
+  }
+  const nominalAgl = enabledCamCnt > 0 ? meanAglRaw / enabledCamCnt : 60;
+
+  // Helper: intersect marked rays with y = sceneGroundY when stereo convergence yields an outlier depth spike
+  const intersectRaysAtPlaneY = (
+    obsList: Array<{ pose: CameraPose6DoF; intr: SolvedIntrinsics; u: number; v: number }>,
+    planeY: number
+  ): { x: number; y: number; z: number } | null => {
+    let sx = 0;
+    let sz = 0;
+    let cnt = 0;
+    for (const ob of obsList) {
+      const ray = unprojectRay6DoF(ob.u, ob.v, ob.pose, ob.intr, true);
+      if (ray.dy >= -0.1) continue;
+      const t = (planeY - ob.pose.cy) / ray.dy;
+      if (t > 1.5 && t < 3500) {
+        sx += ob.pose.cx + ray.dx * t;
+        sz += ob.pose.cz + ray.dz * t;
+        cnt++;
+      }
+    }
+    return cnt > 0 ? { x: sx / cnt, y: planeY, z: sz / cnt } : null;
+  };
 
   const src3d: Array<{ x: number; y: number; z: number }> = [];
   const dst3d: Array<{ x: number; y: number; z: number }> = [];
@@ -1578,14 +1674,21 @@ export function reoptimizeBundleWithGcps(
     const baObs: Array<{ imgIdx: number; u: number; v: number }> = [];
     for (const m of gcp.marks) {
       const idx = idxById.get(m.imageId);
-      if (idx === undefined) continue;
+      if (idx === undefined || images[idx].enabled === false) continue;
       obs.push({ pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v });
       if (calibratedFlags[idx]) {
         baObs.push({ imgIdx: idx, u: m.u, v: m.v });
       }
     }
     if (obs.length < 2) continue;
-    const tri = triangulateTrack6DoF(obs, sceneGroundY);
+    let tri = triangulateTrack6DoF(obs, sceneGroundY);
+    const maxVertDev = Math.max(80, nominalAgl * 1.4);
+    if (!tri || Math.abs(tri.y - sceneGroundY) > maxVertDev) {
+      const planeHit = intersectRaysAtPlaneY(obs, sceneGroundY);
+      if (planeHit) {
+        tri = { x: planeHit.x, y: planeHit.y, z: planeHit.z, meanReprojPx: 1.0, maxParallaxDeg: 0 };
+      }
+    }
     if (!tri) continue;
 
     alignedGcpCount++;
@@ -1625,7 +1728,7 @@ export function reoptimizeBundleWithGcps(
     };
   }
 
-  // Exact 7-DoF Helmert / Umeyama similarity transform mapping clicked GCPs -> true survey GCPs
+  // Gravity-safe aerial 7-DoF Helmert / Umeyama similarity transform mapping clicked GCPs -> true survey GCPs
   const xf = solveSimilarityTransform3D(src3d, dst3d);
   const { scale, R, tx, ty, tz } = xf;
   const Rt = mat3Transpose(R);
@@ -1647,7 +1750,7 @@ export function reoptimizeBundleWithGcps(
     alignedGpsPriors.push({ cx: nx, cy: ny, cz: nz });
   }
 
-  const workingTracks: BATrack[] | undefined = terrain.tiePointTracks
+  let workingTracks: BATrack[] | undefined = terrain.tiePointTracks
     ? terrain.tiePointTracks.map((tr) => {
         const [nx, ny, nz] = transformPt(tr.x, tr.y, tr.z);
         return {
@@ -1660,10 +1763,23 @@ export function reoptimizeBundleWithGcps(
       })
     : undefined;
 
-  // Full 6-DoF + Intrinsics Levenberg-Marquardt Bundle Adjustment anchored strongly to marked 3D GCPs
+  // Full 6-DoF + Intrinsics Levenberg-Marquardt Bundle Adjustment anchored to marked 3D GCPs
+  // Snapshot upright Helmert solution first so BBA can NEVER flip or turn the camera block sideways!
   let meanReprojErrorPx = terrain.meanReprojErrorPx ?? 0.45;
   let nextCamera = camera;
   if (workingTracks && workingTracks.length >= 8 && gcpConstraints.length >= 1) {
+    const helmertPosesBackup: CameraPose6DoF[] = poses.map((p) => ({
+      cx: p.cx,
+      cy: p.cy,
+      cz: p.cz,
+      R: [...p.R] as Mat3,
+    }));
+    const helmertTracksBackup: BATrack[] = workingTracks.map((tr) => ({
+      ...tr,
+      obs: tr.obs.map((o) => ({ ...o })),
+    }));
+    const helmertIntrBackup: SolvedIntrinsics = { ...sharedIntr };
+
     const baRes = runLevenbergMarquardtBBA({
       poses,
       gpsPriors: alignedGpsPriors,
@@ -1675,34 +1791,72 @@ export function reoptimizeBundleWithGcps(
       optimizeIntrinsics: aligned3dCount >= 3 && n >= 4 && workingTracks.length >= 40,
       iterations: 14,
       huberDeltaPx: 2.0,
-      gpsWeightScale: aligned3dCount >= 3 ? 0.03 : 0.12,
-      intrinsicsPriorScale: 2.5,
-      gcpWeight: 220.0,
+      gpsWeightScale: aligned3dCount >= 3 ? 0.12 : 0.25,
+      intrinsicsPriorScale: 3.5,
+      gcpWeight: 120.0,
     });
-    if (Number.isFinite(baRes.meanReprojPx)) {
-      meanReprojErrorPx = Number(baRes.meanReprojPx.toFixed(2));
-    }
 
-    const refImgW = images[0]?.width || camera.imageWidthPx || 4000;
-    const refImgH = images[0]?.height || camera.imageHeightPx || 3000;
-    const solvedFocalPx = sharedIntr.fx * refImgW;
-    const solvedFocalMm =
-      camera.sensorWidthMm > 2
-        ? Number(((solvedFocalPx / refImgW) * camera.sensorWidthMm).toFixed(3))
-        : camera.focalLengthMm;
-    nextCamera = {
-      ...camera,
-      imageWidthPx: refImgW,
-      imageHeightPx: refImgH,
-      focalLengthMm: solvedFocalMm,
-      focalLengthPx: Number(solvedFocalPx.toFixed(1)),
-      cxPx: Number((sharedIntr.cx * refImgW).toFixed(1)),
-      cyPx: Number((sharedIntr.cy * refImgH).toFixed(1)),
-      r1: Number(sharedIntr.k1.toFixed(5)),
-      r2: Number(sharedIntr.k2.toFixed(5)),
-      calibrated: true,
-      optimizedReprojErrorPx: Math.max(0.12, meanReprojErrorPx),
-    };
+    // Upright orientation & focal stability guard: reject BBA if cameras tilted > 12 deg or went sideways
+    let sumAxisDot = 0;
+    let calCnt = 0;
+    let sidewaysDetected = false;
+    for (let i = 0; i < n; i++) {
+      if (!calibratedFlags[i]) continue;
+      calCnt++;
+      const prevR = helmertPosesBackup[i].R;
+      const curR = poses[i].R;
+      // Optical axis in world coords is row 2 of R_w2c: (R[6], R[7], R[8])
+      const dot = prevR[6] * curR[6] + prevR[7] * curR[7] + prevR[8] * curR[8];
+      sumAxisDot += dot;
+      // Camera optical axis must still point predominantly downward (-R[7] >= 0.45) and stay within 15 deg of Helmert
+      if (dot < 0.965 || -curR[7] < 0.45) {
+        sidewaysDetected = true;
+      }
+    }
+    const meanAxisDot = calCnt > 0 ? sumAxisDot / calCnt : 1;
+    const focalRatio = sharedIntr.fx / Math.max(1e-4, helmertIntrBackup.fx);
+    const unstableBba =
+      sidewaysDetected ||
+      meanAxisDot < 0.978 ||
+      !Number.isFinite(focalRatio) ||
+      focalRatio < 0.82 ||
+      focalRatio > 1.22;
+
+    if (unstableBba) {
+      for (let i = 0; i < n; i++) {
+        poses[i].cx = helmertPosesBackup[i].cx;
+        poses[i].cy = helmertPosesBackup[i].cy;
+        poses[i].cz = helmertPosesBackup[i].cz;
+        poses[i].R = helmertPosesBackup[i].R;
+      }
+      workingTracks = helmertTracksBackup;
+      Object.assign(sharedIntr, helmertIntrBackup);
+    } else {
+      if (Number.isFinite(baRes.meanReprojPx)) {
+        meanReprojErrorPx = Number(baRes.meanReprojPx.toFixed(2));
+      }
+
+      const refImgW = images[0]?.width || camera.imageWidthPx || 4000;
+      const refImgH = images[0]?.height || camera.imageHeightPx || 3000;
+      const solvedFocalPx = sharedIntr.fx * refImgW;
+      const solvedFocalMm =
+        camera.sensorWidthMm > 2
+          ? Number(((solvedFocalPx / refImgW) * camera.sensorWidthMm).toFixed(3))
+          : camera.focalLengthMm;
+      nextCamera = {
+        ...camera,
+        imageWidthPx: refImgW,
+        imageHeightPx: refImgH,
+        focalLengthMm: solvedFocalMm,
+        focalLengthPx: Number(solvedFocalPx.toFixed(1)),
+        cxPx: Number((sharedIntr.cx * refImgW).toFixed(1)),
+        cyPx: Number((sharedIntr.cy * refImgH).toFixed(1)),
+        r1: Number(sharedIntr.k1.toFixed(5)),
+        r2: Number(sharedIntr.k2.toFixed(5)),
+        calibrated: true,
+        optimizedReprojErrorPx: Math.max(0.12, meanReprojErrorPx),
+      };
+    }
   }
 
   const nextTiePos = new Float32Array(terrain.tiePointCount * 3);
@@ -2182,8 +2336,9 @@ export async function runStep2DenseMVS(
   denseOptionsInput: DenseCloudOptions = DEFAULT_DENSE_CLOUD_OPTIONS
 ): Promise<TerrainDataset> {
   const { onProgress, isCancelled, pixelProvider } = callbacks;
-  const calImages = images.filter((im) => im.calibrated);
-  const workImages = calImages.length > 0 ? calImages : images;
+  const enabledImages = images.filter((im) => im.enabled !== false);
+  const calImages = enabledImages.filter((im) => im.calibrated);
+  const workImages = calImages.length > 0 ? calImages : enabledImages;
   const n = workImages.length;
   if (n === 0) return step1Terrain;
 
@@ -4191,8 +4346,9 @@ export async function runStep3OrthomosaicAndDSM(
 ): Promise<TerrainDataset> {
   const { onProgress, isCancelled, pixelProvider } = callbacks;
   const s3Opts: Step3Options = { ...DEFAULT_STEP3_OPTIONS, ...step3OptionsInput };
-  const calImages = images.filter((im) => im.calibrated);
-  const workImages = calImages.length > 0 ? calImages : images;
+  const enabledImages = images.filter((im) => im.enabled !== false);
+  const calImages = enabledImages.filter((im) => im.calibrated);
+  const workImages = calImages.length > 0 ? calImages : enabledImages;
   const n = workImages.length;
   if (n === 0) return step2Terrain;
 
@@ -4247,13 +4403,8 @@ export async function runStep3OrthomosaicAndDSM(
     orthoHeight = Math.max(256, Math.floor(orthoHeight * shrink));
   }
 
-  // Decode source photos at high native resolution (1 photo in RAM at a time)
-  const srcMaxDim =
-    template === 'rapid'
-      ? 2400
-      : s3Opts.resolutionMode === 'custom' && s3Opts.customResolutionCmPx <= 1.5
-        ? 5472
-        : 4096;
+  // Decode source photos at full native sensor resolution (1 photo in RAM at a time — zero pre-downsampling blur!)
+  const srcMaxDim = template === 'rapid' ? 2400 : 5472;
 
   const actualOrthoGsdCm = ((widthM / Math.max(1, orthoWidth)) * 100).toFixed(2);
   const totalOrthoPx = orthoWidth * orthoHeight;
@@ -4267,10 +4418,6 @@ export async function runStep3OrthomosaicAndDSM(
     }
   }
 
-  // Compact 4-byte/pixel blending accumulators for sharp nadir-dominant seamline blending
-  const maxW16 = new Uint16Array(totalOrthoPx);
-  const wAcc16 = new Uint16Array(totalOrthoPx);
-
   const halfW = widthM * 0.5;
   const halfD = depthM * 0.5;
   const invOrthoW = 1 / Math.max(1, orthoWidth - 1);
@@ -4282,19 +4429,14 @@ export async function runStep3OrthomosaicAndDSM(
   const zLowPlane = minElevM - 5;
   const zHighPlane = maxElevM + 5;
 
-  // Stream photos 1-by-1: zero multi-image RAM bloat, zero double-interpolation undistort blur!
+  // Precompute camera poses, intrinsics, mean AGL, and exact tight world footprints
+  const camPoses: CameraPose6DoF[] = new Array(n);
+  const camIntrs: SolvedIntrinsics[] = new Array(n);
+  const camBoxes: Array<{ px0: number; px1: number; py0: number; py1: number; valid: boolean }> = new Array(n);
+  let meanCamAgl = 0;
+
   for (let i = 0; i < n; i++) {
-    if (isCancelled?.()) return dsmTerrain;
     const im = workImages[i];
-    onProgress?.(
-      6 + (i / n) * 88,
-      `Step 3/3 — Projecting full-res photo ${i + 1}/${n} into ${orthoWidth}×${orthoHeight}px (${actualOrthoGsdCm} cm/px) orthomosaic (${im.filename})...`
-    );
-    await yieldFrame();
-
-    const rawBuf = await decodeDroneImagePixels(im, srcMaxDim, pixelProvider, true);
-    if (!rawBuf) continue;
-
     const pose: CameraPose6DoF = {
       cx: im.localX,
       cy: im.localY,
@@ -4302,8 +4444,10 @@ export async function runStep3OrthomosaicAndDSM(
       R: buildWorldToCamMatrix(im.omegaDeg || 0, im.phiDeg || 0, im.kappaDeg || 0),
     };
     const intr = buildIntrinsicsFromCamera(im, camera);
+    camPoses[i] = pose;
+    camIntrs[i] = intr;
+    meanCamAgl += Math.max(8, pose.cy - (minElevM + maxElevM) * 0.5);
 
-    // Compute exact tight world footprint [minX..maxX, minZ..maxZ] by ray-casting 5x5 image grid
     let fpMinX = Infinity;
     let fpMaxX = -Infinity;
     let fpMinZ = Infinity;
@@ -4352,8 +4496,160 @@ export async function runStep3OrthomosaicAndDSM(
     const px1 = Math.min(orthoWidth - 1, Math.ceil(((fpMaxX + halfW) / widthM) * (orthoWidth - 1)) + 2);
     const py0 = Math.max(0, Math.floor(((fpMinZ + halfD) / depthM) * (orthoHeight - 1)) - 2);
     const py1 = Math.min(orthoHeight - 1, Math.ceil(((fpMaxZ + halfD) / depthM) * (orthoHeight - 1)) + 2);
-    if (px0 > px1 || py0 > py1) continue;
+    camBoxes[i] = { px0, px1, py0, py1, valid: px0 <= px1 && py0 <= py1 };
+  }
+  meanCamAgl /= Math.max(1, n);
 
+  // ============================================================================
+  // PASS 1: TRUE VORONOI SINGLE-PHOTO WINNER-TAKES-ALL SEAMLINE PARTITION
+  // Every pixel is assigned to ONE crisp closest-to-nadir photo (eliminates ALL multi-photo overlap blur & ghosting!)
+  // ============================================================================
+  onProgress?.(
+    8,
+    `Step 3/3 — Computing sharp Voronoi nadir seamlines across ${n} images (${orthoWidth}×${orthoHeight}px)...`
+  );
+  await yieldFrame();
+
+  const bestImg = new Int16Array(totalOrthoPx).fill(-1);
+  const bestScore = new Uint16Array(totalOrthoPx);
+
+  for (let i = 0; i < n; i++) {
+    if (isCancelled?.()) return dsmTerrain;
+    const box = camBoxes[i];
+    if (!box.valid) continue;
+
+    const pose = camPoses[i];
+    const intr = camIntrs[i];
+    const R0 = pose.R[0], R1 = pose.R[1], R2 = pose.R[2];
+    const R3 = pose.R[3], R4 = pose.R[4], R5 = pose.R[5];
+    const R6 = pose.R[6], R7 = pose.R[7], R8 = pose.R[8];
+    const camX = pose.cx, camY = pose.cy, camZ = pose.cz;
+    const fx = intr.fx, fy = intr.fy, icx = intr.cx, icy = intr.cy;
+    const k1 = intr.k1, k2 = intr.k2;
+    const hasDist = k1 !== 0 || k2 !== 0;
+
+    for (let py = box.py0; py <= box.py1; py++) {
+      if ((py - box.py0) % 512 === 511) {
+        if (isCancelled?.()) return dsmTerrain;
+        await yieldFrame();
+      }
+      const wz = -halfD + py * invOrthoH * depthM;
+      const dz = wz - camZ;
+      const gv = (wz + halfD) * gridScaleZ;
+      let r0 = gv | 0;
+      if (r0 < 0) r0 = 0;
+      else if (r0 > maxRowIdx) r0 = maxRowIdx;
+      const fv = gv < 0 ? 0 : gv > maxRowIdx + 1 ? 1 : gv - r0;
+      const oneMinusFv = 1 - fv;
+      const rowBase0 = r0 * gridCols;
+      const rowBase1 = rowBase0 + gridCols;
+      const orthoRowBase = py * orthoWidth;
+
+      const R2dz = R2 * dz;
+      const R5dz = R5 * dz;
+      const R8dz = R8 * dz;
+
+      for (let px = box.px0; px <= box.px1; px++) {
+        const wx = -halfW + px * invOrthoW * widthM;
+        const gu = (wx + halfW) * gridScaleX;
+        let c0 = gu | 0;
+        if (c0 < 0) c0 = 0;
+        else if (c0 > maxColIdx) c0 = maxColIdx;
+        const fu = gu < 0 ? 0 : gu > maxColIdx + 1 ? 1 : gu - c0;
+        const hVal =
+          (elevations[rowBase0 + c0] * (1 - fu) + elevations[rowBase0 + c0 + 1] * fu) * oneMinusFv +
+          (elevations[rowBase1 + c0] * (1 - fu) + elevations[rowBase1 + c0 + 1] * fu) * fv;
+
+        const dx = wx - camX;
+        const dy = hVal - camY;
+        const zc = R6 * dx + R7 * dy + R8dz;
+        if (zc <= 0.5) continue;
+
+        const invZc = 1 / zc;
+        const xn = (R0 * dx + R1 * dy + R2dz) * invZc;
+        const yn = (R3 * dx + R4 * dy + R5dz) * invZc;
+        let xd = xn;
+        let yd = yn;
+        if (hasDist) {
+          const r2 = xn * xn + yn * yn;
+          if (r2 > 2.25) continue;
+          const rad = 1 + k1 * r2 + k2 * r2 * r2;
+          xd = xn * rad;
+          yd = yn * rad;
+        }
+
+        const u = icx + fx * xd;
+        if (u < 0.015 || u > 0.985) continue;
+        const v = icy + fy * yd;
+        if (v < 0.015 || v > 0.985) continue;
+
+        // Sharpness-first quality score: center of lens + straight-down nadir + higher local GSD (closer camera)
+        const du = u - icx;
+        const dv = v - icy;
+        const radial = Math.min(0.995, (du * du + dv * dv) * 3.85);
+        const omr = 1 - radial;
+        const radialW = omr * omr * omr * omr;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const nadirCos = dist > 1e-2 ? Math.max(0.05, -dy / dist) : 1;
+        const nadirW = nadirCos * nadirCos * nadirCos;
+        const gsdBoost = Math.max(0.45, Math.min(1.45, meanCamAgl / Math.max(5, dist)));
+
+        let edgeDist = u < 1 - u ? u : 1 - u;
+        const vEdge = v < 1 - v ? v : 1 - v;
+        if (vEdge < edgeDist) edgeDist = vEdge;
+        const edgeFade = edgeDist >= 0.04 ? 1 : edgeDist * 25;
+
+        const score = Math.max(1, Math.min(65535, Math.round(radialW * nadirW * gsdBoost * edgeFade * 42000)));
+        const pIdx = orthoRowBase + px;
+        if (score > bestScore[pIdx]) {
+          bestScore[pIdx] = score;
+          bestImg[pIdx] = i;
+        }
+      }
+    }
+  }
+
+  // Count pixels won per photo so unused photos are skipped completely
+  const wonCount = new Int32Array(n);
+  for (let p = 0; p < totalOrthoPx; p++) {
+    const bi = bestImg[p];
+    if (bi >= 0) wonCount[bi]++;
+  }
+
+  // ============================================================================
+  // PASS 2: STREAM FULL-RESOLUTION RAW PHOTOS (1 AT A TIME) INTO WINNING VORONOI CELLS
+  // Crisp Catmull-Rom / Bicubic sampling directly from native raw pixels (zero multi-photo ghosting!)
+  // ============================================================================
+  const catmull = (p0: number, p1: number, p2: number, p3: number, t: number): number => {
+    const t2 = t * t;
+    const t3 = t2 * t;
+    return (
+      0.5 *
+      (2 * p1 +
+        (-p0 + p2) * t +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * t3)
+    );
+  };
+
+  for (let i = 0; i < n; i++) {
+    if (isCancelled?.()) return dsmTerrain;
+    if (wonCount[i] === 0) continue;
+    const box = camBoxes[i];
+    if (!box.valid) continue;
+
+    const im = workImages[i];
+    onProgress?.(
+      18 + (i / n) * 74,
+      `Step 3/3 — Sampling full-res sharp mosaic tile ${i + 1}/${n} (${im.filename})...`
+    );
+    await yieldFrame();
+
+    const rawBuf = await decodeDroneImagePixels(im, srcMaxDim, pixelProvider, true);
+    if (!rawBuf) continue;
+
+    const pose = camPoses[i];
+    const intr = camIntrs[i];
     const R0 = pose.R[0], R1 = pose.R[1], R2 = pose.R[2];
     const R3 = pose.R[3], R4 = pose.R[4], R5 = pose.R[5];
     const R6 = pose.R[6], R7 = pose.R[7], R8 = pose.R[8];
@@ -4371,12 +4667,12 @@ export async function runStep3OrthomosaicAndDSM(
     const srcRgba = rawBuf.rgba;
     const srcRowStride = srcW * 4;
 
-    for (let py = py0; py <= py1; py++) {
-      if ((py - py0) % 192 === 191) {
+    for (let py = box.py0; py <= box.py1; py++) {
+      if ((py - box.py0) % 256 === 255) {
         if (isCancelled?.()) return dsmTerrain;
         await yieldFrame();
       }
-
+      const orthoRowBase = py * orthoWidth;
       const wz = -halfD + py * invOrthoH * depthM;
       const dz = wz - camZ;
       const gv = (wz + halfD) * gridScaleZ;
@@ -4387,26 +4683,25 @@ export async function runStep3OrthomosaicAndDSM(
       const oneMinusFv = 1 - fv;
       const rowBase0 = r0 * gridCols;
       const rowBase1 = rowBase0 + gridCols;
-      const orthoRowBase = py * orthoWidth;
 
       const R2dz = R2 * dz;
       const R5dz = R5 * dz;
       const R8dz = R8 * dz;
 
-      for (let px = px0; px <= px1; px++) {
-        const wx = -halfW + px * invOrthoW * widthM;
+      for (let px = box.px0; px <= box.px1; px++) {
+        const pIdx = orthoRowBase + px;
+        if (bestImg[pIdx] !== i) continue;
 
-        // Inline bilinear DSM surface height lookup
+        const wx = -halfW + px * invOrthoW * widthM;
         const gu = (wx + halfW) * gridScaleX;
         let c0 = gu | 0;
         if (c0 < 0) c0 = 0;
         else if (c0 > maxColIdx) c0 = maxColIdx;
         const fu = gu < 0 ? 0 : gu > maxColIdx + 1 ? 1 : gu - c0;
-        const h0 = elevations[rowBase0 + c0] * (1 - fu) + elevations[rowBase0 + c0 + 1] * fu;
-        const h1 = elevations[rowBase1 + c0] * (1 - fu) + elevations[rowBase1 + c0 + 1] * fu;
-        const hVal = h0 * oneMinusFv + h1 * fv;
+        const hVal =
+          (elevations[rowBase0 + c0] * (1 - fu) + elevations[rowBase0 + c0 + 1] * fu) * oneMinusFv +
+          (elevations[rowBase1 + c0] * (1 - fu) + elevations[rowBase1 + c0 + 1] * fu) * fv;
 
-        // Inline 6-DoF Brown-Conrady projection directly into native raw photo pixels
         const dx = wx - camX;
         const dy = hVal - camY;
         const zc = R6 * dx + R7 * dy + R8dz;
@@ -4419,40 +4714,14 @@ export async function runStep3OrthomosaicAndDSM(
         let yd = yn;
         if (hasDist) {
           const r2 = xn * xn + yn * yn;
-          if (r2 > 2.25) continue; // Reject extreme beyond-FOV foldback
+          if (r2 > 2.25) continue;
           const rad = 1 + k1 * r2 + k2 * r2 * r2;
           xd = xn * rad;
           yd = yn * rad;
         }
 
         const u = icx + fx * xd;
-        if (u < 0.005 || u > 0.995) continue;
         const v = icy + fy * yd;
-        if (v < 0.005 || v > 0.995) continue;
-
-        // Nadir-dominant seamline weight: strongly favors straight-down center of closest photo
-        const du = u - icx;
-        const dv = v - icy;
-        const radial = Math.min(0.995, (du * du + dv * dv) * 3.85);
-        const oneMinusRad = 1 - radial;
-        const radialW = oneMinusRad * oneMinusRad * oneMinusRad * oneMinusRad;
-        const distSq = dx * dx + dy * dy + dz * dz;
-        const nadirCos = distSq > 1e-4 ? Math.max(0.05, -dy / Math.sqrt(distSq)) : 1;
-        const nadirW = nadirCos * nadirCos * nadirCos;
-
-        let edgeDist = u < 1 - u ? u : 1 - u;
-        const vEdge = v < 1 - v ? v : 1 - v;
-        if (vEdge < edgeDist) edgeDist = vEdge;
-        const edgeFade = edgeDist >= 0.04 ? 1 : edgeDist * 25;
-
-        const w16 = Math.max(1, Math.min(16383, Math.round(radialW * nadirW * edgeFade * 16383)));
-
-        const pIdx = orthoRowBase + px;
-        const curMax = maxW16[pIdx];
-        // Skip oblique/distant photos early before even reading source pixels!
-        if (curMax > 0 && w16 < curMax * 0.35) continue;
-
-        // Inline bilinear RGB sampling from full-res raw photo
         let sx = u * srcW1;
         let sy = v * srcH1;
         if (sx < 0) sx = 0;
@@ -4462,44 +4731,232 @@ export async function runStep3OrthomosaicAndDSM(
 
         const sx0 = sx | 0;
         const sy0 = sy | 0;
-        const i00 = sy0 * srcRowStride + (sx0 << 2);
-        if (srcRgba[i00 + 3] < 200) continue;
-
         const sfx = sx - sx0;
         const sfy = sy - sy0;
-        const sw00 = (1 - sfx) * (1 - sfy);
-        const sw10 = sfx * (1 - sfy);
-        const sw01 = (1 - sfx) * sfy;
-        const sw11 = sfx * sfy;
-        const i10 = i00 + 4;
-        const i01 = i00 + srcRowStride;
-        const i11 = i01 + 4;
-
-        const cr = srcRgba[i00] * sw00 + srcRgba[i10] * sw10 + srcRgba[i01] * sw01 + srcRgba[i11] * sw11;
-        const cg = srcRgba[i00 + 1] * sw00 + srcRgba[i10 + 1] * sw10 + srcRgba[i01 + 1] * sw01 + srcRgba[i11 + 1] * sw11;
-        const cb = srcRgba[i00 + 2] * sw00 + srcRgba[i10 + 2] * sw10 + srcRgba[i01 + 2] * sw01 + srcRgba[i11 + 2] * sw11;
-
         const outIdx = pIdx << 2;
-        if (curMax === 0 || w16 > curMax * 2.2) {
-          // Clearly superior nadir photo: write crisp native pixel directly (zero ghosting!)
-          orthoRgba[outIdx] = (cr + 0.5) | 0;
-          orthoRgba[outIdx + 1] = (cg + 0.5) | 0;
-          orthoRgba[outIdx + 2] = (cb + 0.5) | 0;
+
+        // Crisp Bicubic Catmull-Rom inside interior (preserves sharp rock & edge detail), Bilinear at 1px border
+        if (sx0 >= 1 && sx0 <= srcW - 3 && sy0 >= 1 && sy0 <= srcH - 3) {
+          let cr = 0, cg = 0, cb = 0;
+          const rRow0 = (sy0 - 1) * srcRowStride + ((sx0 - 1) << 2);
+          const rRow1 = rRow0 + srcRowStride;
+          const rRow2 = rRow1 + srcRowStride;
+          const rRow3 = rRow2 + srcRowStride;
+
+          // Channel 0 (R)
+          const r0v = catmull(srcRgba[rRow0], srcRgba[rRow0 + 4], srcRgba[rRow0 + 8], srcRgba[rRow0 + 12], sfx);
+          const r1v = catmull(srcRgba[rRow1], srcRgba[rRow1 + 4], srcRgba[rRow1 + 8], srcRgba[rRow1 + 12], sfx);
+          const r2v = catmull(srcRgba[rRow2], srcRgba[rRow2 + 4], srcRgba[rRow2 + 8], srcRgba[rRow2 + 12], sfx);
+          const r3v = catmull(srcRgba[rRow3], srcRgba[rRow3 + 4], srcRgba[rRow3 + 8], srcRgba[rRow3 + 12], sfx);
+          cr = catmull(r0v, r1v, r2v, r3v, sfy);
+
+          // Channel 1 (G)
+          const g0v = catmull(srcRgba[rRow0 + 1], srcRgba[rRow0 + 5], srcRgba[rRow0 + 9], srcRgba[rRow0 + 13], sfx);
+          const g1v = catmull(srcRgba[rRow1 + 1], srcRgba[rRow1 + 5], srcRgba[rRow1 + 9], srcRgba[rRow1 + 13], sfx);
+          const g2v = catmull(srcRgba[rRow2 + 1], srcRgba[rRow2 + 5], srcRgba[rRow2 + 9], srcRgba[rRow2 + 13], sfx);
+          const g3v = catmull(srcRgba[rRow3 + 1], srcRgba[rRow3 + 5], srcRgba[rRow3 + 9], srcRgba[rRow3 + 13], sfx);
+          cg = catmull(g0v, g1v, g2v, g3v, sfy);
+
+          // Channel 2 (B)
+          const b0v = catmull(srcRgba[rRow0 + 2], srcRgba[rRow0 + 6], srcRgba[rRow0 + 10], srcRgba[rRow0 + 14], sfx);
+          const b1v = catmull(srcRgba[rRow1 + 2], srcRgba[rRow1 + 6], srcRgba[rRow1 + 10], srcRgba[rRow1 + 14], sfx);
+          const b2v = catmull(srcRgba[rRow2 + 2], srcRgba[rRow2 + 6], srcRgba[rRow2 + 10], srcRgba[rRow2 + 14], sfx);
+          const b3v = catmull(srcRgba[rRow3 + 2], srcRgba[rRow3 + 6], srcRgba[rRow3 + 10], srcRgba[rRow3 + 14], sfx);
+          cb = catmull(b0v, b1v, b2v, b3v, sfy);
+
+          orthoRgba[outIdx] = cr < 0 ? 0 : cr > 255 ? 255 : (cr + 0.5) | 0;
+          orthoRgba[outIdx + 1] = cg < 0 ? 0 : cg > 255 ? 255 : (cg + 0.5) | 0;
+          orthoRgba[outIdx + 2] = cb < 0 ? 0 : cb > 255 ? 255 : (cb + 0.5) | 0;
           orthoRgba[outIdx + 3] = 255;
-          maxW16[pIdx] = w16;
-          wAcc16[pIdx] = w16;
         } else {
-          // Co-nadir seamline zone: smooth feather blend across seam boundary
-          const prevAcc = wAcc16[pIdx];
-          const nextAcc = prevAcc + w16;
-          const alpha = w16 / nextAcc;
-          orthoRgba[outIdx] = Math.round(orthoRgba[outIdx] + (cr - orthoRgba[outIdx]) * alpha);
-          orthoRgba[outIdx + 1] = Math.round(orthoRgba[outIdx + 1] + (cg - orthoRgba[outIdx + 1]) * alpha);
-          orthoRgba[outIdx + 2] = Math.round(orthoRgba[outIdx + 2] + (cb - orthoRgba[outIdx + 2]) * alpha);
+          const i00 = sy0 * srcRowStride + (sx0 << 2);
+          const i10 = i00 + 4;
+          const i01 = i00 + srcRowStride;
+          const i11 = i01 + 4;
+          const sw00 = (1 - sfx) * (1 - sfy);
+          const sw10 = sfx * (1 - sfy);
+          const sw01 = (1 - sfx) * sfy;
+          const sw11 = sfx * sfy;
+          orthoRgba[outIdx] =
+            (srcRgba[i00] * sw00 + srcRgba[i10] * sw10 + srcRgba[i01] * sw01 + srcRgba[i11] * sw11 + 0.5) | 0;
+          orthoRgba[outIdx + 1] =
+            (srcRgba[i00 + 1] * sw00 + srcRgba[i10 + 1] * sw10 + srcRgba[i01 + 1] * sw01 + srcRgba[i11 + 1] * sw11 + 0.5) | 0;
+          orthoRgba[outIdx + 2] =
+            (srcRgba[i00 + 2] * sw00 + srcRgba[i10 + 2] * sw10 + srcRgba[i01 + 2] * sw01 + srcRgba[i11 + 2] * sw11 + 0.5) | 0;
           orthoRgba[outIdx + 3] = 255;
-          wAcc16[pIdx] = nextAcc > 65535 ? 65535 : nextAcc;
-          if (w16 > curMax) maxW16[pIdx] = w16;
         }
+      }
+    }
+  }
+
+  // ============================================================================
+  // PASS 3: ZERO-BLUR SEAMLINE EXPOSURE BALANCING (PER-PHOTO GAIN EQUALIZATION)
+  // Balances sunny/cloudy exposure differences across Voronoi seamlines without blurring a single texture pixel!
+  // ============================================================================
+  if (n > 1) {
+    onProgress?.(94, `Step 3/3 — Equalizing radiometric exposure across seamlines...`);
+    await yieldFrame();
+
+    const pairSumA = new Map<number, [number, number, number, number]>();
+    const pairSumB = new Map<number, [number, number, number]>();
+
+    // Sample seamline boundaries on a fast stride-2 scan
+    for (let py = 1; py < orthoHeight - 1; py += 2) {
+      const rowOff = py * orthoWidth;
+      for (let px = 1; px < orthoWidth - 1; px += 2) {
+        const pIdx = rowOff + px;
+        const a = bestImg[pIdx];
+        if (a < 0) continue;
+        const oA = pIdx << 2;
+        if (orthoRgba[oA + 3] < 200) continue;
+
+        const rIdx = pIdx + 1;
+        const bRight = bestImg[rIdx];
+        if (bRight >= 0 && bRight !== a && orthoRgba[(rIdx << 2) + 3] >= 200) {
+          const lo = a < bRight ? a : bRight;
+          const hi = a < bRight ? bRight : a;
+          const key = lo * n + hi;
+          const oLo = a < bRight ? oA : rIdx << 2;
+          const oHi = a < bRight ? rIdx << 2 : oA;
+          let accA = pairSumA.get(key);
+          let accB = pairSumB.get(key);
+          if (!accA || !accB) {
+            accA = [0, 0, 0, 0];
+            accB = [0, 0, 0];
+            pairSumA.set(key, accA);
+            pairSumB.set(key, accB);
+          }
+          accA[0] += orthoRgba[oLo];
+          accA[1] += orthoRgba[oLo + 1];
+          accA[2] += orthoRgba[oLo + 2];
+          accA[3] += 1;
+          accB[0] += orthoRgba[oHi];
+          accB[1] += orthoRgba[oHi + 1];
+          accB[2] += orthoRgba[oHi + 2];
+        }
+
+        const dIdx = pIdx + orthoWidth;
+        const bDown = bestImg[dIdx];
+        if (bDown >= 0 && bDown !== a && orthoRgba[(dIdx << 2) + 3] >= 200) {
+          const lo = a < bDown ? a : bDown;
+          const hi = a < bDown ? bDown : a;
+          const key = lo * n + hi;
+          const oLo = a < bDown ? oA : dIdx << 2;
+          const oHi = a < bDown ? dIdx << 2 : oA;
+          let accA = pairSumA.get(key);
+          let accB = pairSumB.get(key);
+          if (!accA || !accB) {
+            accA = [0, 0, 0, 0];
+            accB = [0, 0, 0];
+            pairSumA.set(key, accA);
+            pairSumB.set(key, accB);
+          }
+          accA[0] += orthoRgba[oLo];
+          accA[1] += orthoRgba[oLo + 1];
+          accA[2] += orthoRgba[oLo + 2];
+          accA[3] += 1;
+          accB[0] += orthoRgba[oHi];
+          accB[1] += orthoRgba[oHi + 1];
+          accB[2] += orthoRgba[oHi + 2];
+        }
+      }
+    }
+
+    // Solve smooth per-photo RGB gains via damped Gauss-Seidel (anchored around 1.0)
+    const gainR = new Float32Array(n).fill(1);
+    const gainG = new Float32Array(n).fill(1);
+    const gainB = new Float32Array(n).fill(1);
+    const edges: Array<{ a: number; b: number; w: number; rA: number; gA: number; bA: number; rB: number; gB: number; bB: number }> = [];
+    for (const [key, accA] of pairSumA.entries()) {
+      const cnt = accA[3];
+      if (cnt < 12) continue;
+      const accB = pairSumB.get(key)!;
+      const a = Math.floor(key / n);
+      const b = key - a * n;
+      edges.push({
+        a,
+        b,
+        w: Math.min(200, cnt),
+        rA: Math.max(12, accA[0] / cnt),
+        gA: Math.max(12, accA[1] / cnt),
+        bA: Math.max(12, accA[2] / cnt),
+        rB: Math.max(12, accB[0] / cnt),
+        gB: Math.max(12, accB[1] / cnt),
+        bB: Math.max(12, accB[2] / cnt),
+      });
+    }
+
+    if (edges.length > 0) {
+      const numR = new Float64Array(n);
+      const denR = new Float64Array(n);
+      const numG = new Float64Array(n);
+      const denG = new Float64Array(n);
+      const numB = new Float64Array(n);
+      const denB = new Float64Array(n);
+      const priorW = 18.0;
+
+      for (let it = 0; it < 12; it++) {
+        numR.fill(priorW);
+        denR.fill(priorW);
+        numG.fill(priorW);
+        denG.fill(priorW);
+        numB.fill(priorW);
+        denB.fill(priorW);
+        for (const e of edges) {
+          numR[e.a] += e.w * (gainR[e.b] * e.rB) / e.rA;
+          denR[e.a] += e.w;
+          numR[e.b] += e.w * (gainR[e.a] * e.rA) / e.rB;
+          denR[e.b] += e.w;
+
+          numG[e.a] += e.w * (gainG[e.b] * e.gB) / e.gA;
+          denG[e.a] += e.w;
+          numG[e.b] += e.w * (gainG[e.a] * e.gA) / e.gB;
+          denG[e.b] += e.w;
+
+          numB[e.a] += e.w * (gainB[e.b] * e.bB) / e.bA;
+          denB[e.a] += e.w;
+          numB[e.b] += e.w * (gainB[e.a] * e.bA) / e.bB;
+          denB[e.b] += e.w;
+        }
+        for (let i = 0; i < n; i++) {
+          gainR[i] = Math.max(0.86, Math.min(1.16, numR[i] / denR[i]));
+          gainG[i] = Math.max(0.86, Math.min(1.16, numG[i] / denG[i]));
+          gainB[i] = Math.max(0.86, Math.min(1.16, numB[i] / denB[i]));
+        }
+      }
+
+      // Normalize average gain across active photos to 1.0
+      let sumGR = 0, sumGG = 0, sumGB = 0, activeN = 0;
+      for (let i = 0; i < n; i++) {
+        if (wonCount[i] > 0) {
+          sumGR += gainR[i];
+          sumGG += gainG[i];
+          sumGB += gainB[i];
+          activeN++;
+        }
+      }
+      if (activeN > 0) {
+        const invR = activeN / sumGR;
+        const invG = activeN / sumGG;
+        const invB = activeN / sumGB;
+        for (let i = 0; i < n; i++) {
+          gainR[i] = Math.max(0.86, Math.min(1.16, gainR[i] * invR));
+          gainG[i] = Math.max(0.86, Math.min(1.16, gainG[i] * invG));
+          gainB[i] = Math.max(0.86, Math.min(1.16, gainB[i] * invB));
+        }
+      }
+
+      for (let p = 0; p < totalOrthoPx; p++) {
+        const bi = bestImg[p];
+        if (bi < 0) continue;
+        const o = p << 2;
+        if (orthoRgba[o + 3] < 200) continue;
+        const vr = orthoRgba[o] * gainR[bi];
+        const vg = orthoRgba[o + 1] * gainG[bi];
+        const vb = orthoRgba[o + 2] * gainB[bi];
+        orthoRgba[o] = vr > 255 ? 255 : (vr + 0.5) | 0;
+        orthoRgba[o + 1] = vg > 255 ? 255 : (vg + 0.5) | 0;
+        orthoRgba[o + 2] = vb > 255 ? 255 : (vb + 0.5) | 0;
       }
     }
   }
@@ -4513,7 +4970,7 @@ export async function runStep3OrthomosaicAndDSM(
       const pIdx = oy * orthoWidth + ox;
       const oIdx = pIdx * 4;
       const gIdx = r * gridCols + c;
-      if (maxW16[pIdx] > 0) {
+      if (bestImg[pIdx] >= 0 && orthoRgba[oIdx + 3] >= 200) {
         nextRgb[gIdx * 3] = orthoRgba[oIdx];
         nextRgb[gIdx * 3 + 1] = orthoRgba[oIdx + 1];
         nextRgb[gIdx * 3 + 2] = orthoRgba[oIdx + 2];
@@ -4529,7 +4986,7 @@ export async function runStep3OrthomosaicAndDSM(
 
   onProgress?.(
     100,
-    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px (${actualOrthoGsdCm} cm/px) True Orthomosaic & DSM generated${disabledCount > 0 ? ` (${disabledCount.toLocaleString()} disabled points excluded)` : ''}`
+    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px (${actualOrthoGsdCm} cm/px) Sharp Voronoi True Orthomosaic & DSM generated${disabledCount > 0 ? ` (${disabledCount.toLocaleString()} disabled points excluded)` : ''}`
   );
 
   return {

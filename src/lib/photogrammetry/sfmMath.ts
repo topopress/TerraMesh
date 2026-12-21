@@ -1717,6 +1717,7 @@ export function runLevenbergMarquardtBBA(params: {
       }
     }
 
+    const huberGcpPx = 8.0;
     for (let g = 0; g < gcpConstraints.length; g++) {
       const gc = gcpConstraints[g];
       for (let o = 0; o < gc.obs.length; o++) {
@@ -1726,7 +1727,8 @@ export function runLevenbergMarquardtBBA(params: {
         if (!pr || pr.zc <= 1.0) return 1e18;
         const rx = (pr.u - ob.u) * pxScaleX;
         const ry = (pr.v - ob.v) * pxScaleY;
-        cost += 0.5 * wGcp * (rx * rx + ry * ry);
+        const r = Math.hypot(rx, ry);
+        cost += wGcp * (r <= huberGcpPx ? 0.5 * r * r : huberGcpPx * (r - 0.5 * huberGcpPx));
       }
     }
 
@@ -2117,6 +2119,7 @@ export function runLevenbergMarquardtBBA(params: {
       }
 
       // 2) Add fixed 3D GCP constraints directly into S and rhs
+      const huberGcpPx = 8.0;
       for (let g = 0; g < gcpConstraints.length; g++) {
         const gc = gcpConstraints[g];
         for (let o = 0; o < gc.obs.length; o++) {
@@ -2125,26 +2128,28 @@ export function runLevenbergMarquardtBBA(params: {
           if (ci < 0) continue;
           const jac = computeAnalyticalObsJacobian(gc.x, gc.y, gc.z, poses[ob.imgIdx], ob.u, ob.v);
           if (!jac) continue;
+          const rMag = Math.hypot(jac.rx, jac.ry);
+          const wEff = wGcp * (rMag > huberGcpPx ? huberGcpPx / rMag : 1.0);
           const cOff = ci * 6;
           for (let r = 0; r < 6; r++) {
-            rhs[cOff + r] -= wGcp * (JcamX[r] * jac.rx + JcamY[r] * jac.ry);
+            rhs[cOff + r] -= wEff * (JcamX[r] * jac.rx + JcamY[r] * jac.ry);
             const sRow = (cOff + r) * P + cOff;
             for (let c = r; c < 6; c++) {
-              S[sRow + c] += wGcp * (JcamX[r] * JcamX[c] + JcamY[r] * JcamY[c]);
+              S[sRow + c] += wEff * (JcamX[r] * JcamX[c] + JcamY[r] * JcamY[c]);
             }
           }
           if (optimizeIntrinsics) {
             for (let r = 0; r < 5; r++) {
-              rhs[intrOffset + r] -= wGcp * (JintrX[r] * jac.rx + JintrY[r] * jac.ry);
+              rhs[intrOffset + r] -= wEff * (JintrX[r] * jac.rx + JintrY[r] * jac.ry);
               const iRow = (intrOffset + r) * P + intrOffset;
               for (let c = r; c < 5; c++) {
-                S[iRow + c] += wGcp * (JintrX[r] * JintrX[c] + JintrY[r] * JintrY[c]);
+                S[iRow + c] += wEff * (JintrX[r] * JintrX[c] + JintrY[r] * JintrY[c]);
               }
             }
             for (let r = 0; r < 6; r++) {
               const sRow = (cOff + r) * P + intrOffset;
               for (let c = 0; c < 5; c++) {
-                S[sRow + c] += wGcp * (JcamX[r] * JintrX[c] + JcamY[r] * JintrY[c]);
+                S[sRow + c] += wEff * (JcamX[r] * JintrX[c] + JcamY[r] * JintrY[c]);
               }
             }
           }
@@ -2476,10 +2481,13 @@ export function runGuidedEpipolarRematch(
 }
 
 /**
- * Exact 7-DoF Helmert / Umeyama similarity transform (scale, proper SO(3) rotation R, translation t)
- * mapping 3D source points (e.g. triangulated image-marked GCPs) onto true surveyed 3D GCP coordinates.
- * Handles 1-point (3-DoF shift), 2-point (yaw + scale + 3D shift), and 3+ point (full 7-DoF with
- * planar aerial +Y-up disambiguation) robustly.
+ * Gravity-safe aerial 7-DoF Helmert / Umeyama similarity transform (scale, proper SO(3) rotation R, translation t)
+ * mapping 3D source points (triangulated image-marked GCPs) onto true surveyed 3D GCP coordinates.
+ *
+ * Always computes a guaranteed-upright 4-DoF horizontal similarity (scale + yaw + 3D shift with robust median Z)
+ * first, and only upgrades to full 7-DoF (adding pitch/roll tilt) when >= 3 well-conditioned, non-collinear
+ * inlier GCPs yield a physically plausible aerial tilt (<= 12 deg, R[4] >= 0.978) and lower 3D RMS.
+ * This makes it mathematically impossible for noisy clicks or collinear GCPs to flip or turn a cloud sideways.
  */
 export function solveSimilarityTransform3D(
   src: Array<{ x: number; y: number; z: number }>,
@@ -2503,116 +2511,167 @@ export function solveSimilarityTransform3D(
     return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
   }
 
-  // 2 GCPs: exact horizontal yaw + metric scale + 3D translation (preserves level horizon)
-  if (n === 2) {
-    const sx = src[1].x - src[0].x;
-    const sz = src[1].z - src[0].z;
-    const dx = dst[1].x - dst[0].x;
-    const dz = dst[1].z - dst[0].z;
-    const lenSrc = Math.hypot(sx, sz);
-    const lenDst = Math.hypot(dx, dz);
-    if (lenSrc < 1.0 || lenDst < 1.0) {
-      return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
-    }
-    const scale = Math.max(0.75, Math.min(1.35, lenDst / lenSrc));
-    const angSrc = Math.atan2(sz, sx);
-    const angDst = Math.atan2(dz, dx);
-    const dAng = angDst - angSrc;
-    const c = Math.cos(dAng);
-    const s = Math.sin(dAng);
-    const R: Mat3 = [c, 0, -s, 0, 1, 0, s, 0, c];
-    const tx = mdx - scale * (R[0] * msx + R[1] * msy + R[2] * msz);
-    const ty = mdy - scale * (R[3] * msx + R[4] * msy + R[5] * msz);
-    const tz = mdz - scale * (R[6] * msx + R[7] * msy + R[8] * msz);
-    return { scale, R, tx, ty, tz };
-  }
-
-  // >= 3 GCPs: Exact Umeyama / Kabsch 7-DoF Helmert similarity transform
-  let varSrc = 0;
-  const H: Mat3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  // Step 1: Guaranteed-upright 4-DoF Horizontal Similarity (yaw + scale + tx/tz) + robust median vertical shift ty
+  // Completely immune to noisy ray-triangulation depths in src[i].y!
+  let varXZ = 0;
+  let sumCos = 0;
+  let sumSin = 0;
   for (let i = 0; i < n; i++) {
     const px = src[i].x - msx;
-    const py = src[i].y - msy;
     const pz = src[i].z - msz;
     const qx = dst[i].x - mdx;
-    const qy = dst[i].y - mdy;
     const qz = dst[i].z - mdz;
+    varXZ += px * px + pz * pz;
+    sumCos += qx * px + qz * pz;
+    sumSin += qz * px - qx * pz;
+  }
+
+  const solveUpright4DoF = () => {
+    if (varXZ < 1.0) {
+      return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
+    }
+    const mag = Math.hypot(sumCos, sumSin);
+    const yaw = mag > 1e-9 ? Math.atan2(sumSin, sumCos) : 0;
+    const c = Math.cos(yaw);
+    const s = Math.sin(yaw);
+    const R4: Mat3 = [c, 0, -s, 0, 1, 0, s, 0, c];
+    const rawScale = mag / varXZ;
+    const sc4 = Number.isFinite(rawScale) ? Math.max(0.8, Math.min(1.25, rawScale)) : 1.0;
+
+    // Robust median vertical shift so 1 bad triangulated click cannot bias the entire elevation datum
+    const dYs: number[] = [];
+    for (let i = 0; i < n; i++) {
+      dYs.push(dst[i].y - sc4 * src[i].y);
+    }
+    dYs.sort((a, b) => a - b);
+    const mid = Math.floor(dYs.length / 2);
+    const ty4 =
+      dYs.length % 2 === 1 ? dYs[mid] : 0.5 * (dYs[mid - 1] + dYs[mid]);
+
+    const tx4 = mdx - sc4 * (R4[0] * msx + R4[2] * msz);
+    const tz4 = mdz - sc4 * (R4[6] * msx + R4[8] * msz);
+    return { scale: sc4, R: R4, tx: tx4, ty: ty4, tz: tz4 };
+  };
+
+  const upright = solveUpright4DoF();
+  if (n === 2) return upright;
+
+  // Step 2: Check 2D horizontal spread (reject collinear / corridor GCP layouts from fitting unconstrained 3D roll)
+  let cXX = 0, cXZ = 0, cZZ = 0;
+  for (let i = 0; i < n; i++) {
+    const qx = dst[i].x - mdx;
+    const qz = dst[i].z - mdz;
+    cXX += qx * qx;
+    cXZ += qx * qz;
+    cZZ += qz * qz;
+  }
+  const trace2D = cXX + cZZ;
+  const disc2D = Math.sqrt(Math.max(0, (cXX - cZZ) * (cXX - cZZ) + 4 * cXZ * cXZ));
+  const lamMax2D = 0.5 * (trace2D + disc2D);
+  const lamMin2D = 0.5 * (trace2D - disc2D);
+  if (lamMax2D < 4.0 || lamMin2D / lamMax2D < 0.04) {
+    return upright;
+  }
+
+  // Filter out wild vertical triangulation outliers before attempting 3D tilt estimation
+  const vertErrs = src.map((p, i) => Math.abs(upright.scale * p.y + upright.ty - dst[i].y));
+  const sortedVert = [...vertErrs].sort((a, b) => a - b);
+  const medVert = sortedVert[Math.floor(sortedVert.length / 2)] ?? 0;
+  const vertCut = Math.max(12.0, medVert * 3.5 + 2.0);
+  const inliers: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (vertErrs[i] <= vertCut) inliers.push(i);
+  }
+  if (inliers.length < 3) return upright;
+
+  // Step 3: Exact Umeyama / Kabsch 7-DoF Helmert transform on clean non-collinear inliers
+  let isx = 0, isy = 0, isz = 0;
+  let idx = 0, idy = 0, idz = 0;
+  for (const k of inliers) {
+    isx += src[k].x; isy += src[k].y; isz += src[k].z;
+    idx += dst[k].x; idy += dst[k].y; idz += dst[k].z;
+  }
+  const m = inliers.length;
+  isx /= m; isy /= m; isz /= m;
+  idx /= m; idy /= m; idz /= m;
+
+  let varSrc = 0;
+  const H: Mat3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (const k of inliers) {
+    const px = src[k].x - isx;
+    const py = src[k].y - isy;
+    const pz = src[k].z - isz;
+    const qx = dst[k].x - idx;
+    const qy = dst[k].y - idy;
+    const qz = dst[k].z - idz;
     varSrc += px * px + py * py + pz * pz;
 
     H[0] += qx * px; H[1] += qx * py; H[2] += qx * pz;
     H[3] += qy * px; H[4] += qy * py; H[5] += qy * pz;
     H[6] += qz * px; H[7] += qz * py; H[8] += qz * pz;
   }
-
-  if (varSrc < 1e-3) {
-    return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
-  }
+  if (varSrc < 1.0) return upright;
 
   const { U, V } = svd3x3(H);
   const Vt = mat3Transpose(V);
-
   const detMat3 = (M: Mat3) =>
     M[0] * (M[4] * M[8] - M[5] * M[7]) -
     M[1] * (M[3] * M[8] - M[5] * M[6]) +
     M[2] * (M[3] * M[7] - M[4] * M[6]);
 
-  const buildCand = (flipCol2: boolean): { R: Mat3; s: number; err: number } => {
-    const Umod: Mat3 = [...U];
-    if (flipCol2) {
-      Umod[2] = -Umod[2]; Umod[5] = -Umod[5]; Umod[8] = -Umod[8];
-    }
-    let Rraw = mat3Mul(Umod, Vt);
-    if (detMat3(Rraw) < 0) {
-      const Ufix: Mat3 = [
-        Umod[0], Umod[1], -Umod[2],
-        Umod[3], Umod[4], -Umod[5],
-        Umod[6], Umod[7], -Umod[8],
-      ];
-      Rraw = mat3Mul(Ufix, Vt);
-    }
-    const R = orthonormalizeMat3(Rraw);
-    let traceRtH = 0;
-    for (let r = 0; r < 3; r++) {
-      for (let c = 0; c < 3; c++) {
-        traceRtH += R[r * 3 + c] * H[r * 3 + c];
-      }
-    }
-    const rawScale = traceRtH / varSrc;
-    const sc = Number.isFinite(rawScale) ? Math.max(0.75, Math.min(1.35, rawScale)) : 1.0;
-    const tx = mdx - sc * (R[0] * msx + R[1] * msy + R[2] * msz);
-    const ty = mdy - sc * (R[3] * msx + R[4] * msy + R[5] * msz);
-    const tz = mdz - sc * (R[6] * msx + R[7] * msy + R[8] * msz);
-    let err = 0;
-    for (let i = 0; i < n; i++) {
-      const ex = sc * (R[0] * src[i].x + R[1] * src[i].y + R[2] * src[i].z) + tx - dst[i].x;
-      const ey = sc * (R[3] * src[i].x + R[4] * src[i].y + R[5] * src[i].z) + ty - dst[i].y;
-      const ez = sc * (R[6] * src[i].x + R[7] * src[i].y + R[8] * src[i].z) + tz - dst[i].z;
-      err += ex * ex + ey * ey + ez * ez;
-    }
-    const penalty = R[4] < 0.35 ? 1e12 : 0;
-    return { R, s: sc, err: err + penalty };
-  };
+  let Rraw = mat3Mul(U, Vt);
+  if (detMat3(Rraw) < 0) {
+    const Ufix: Mat3 = [
+      U[0], U[1], -U[2],
+      U[3], U[4], -U[5],
+      U[6], U[7], -U[8],
+    ];
+    Rraw = mat3Mul(Ufix, Vt);
+  }
+  const R3 = orthonormalizeMat3(Rraw);
 
-  const candA = buildCand(false);
-  const candB = buildCand(true);
-  let transErr = 0;
-  const tdx = mdx - msx, tdy = mdy - msy, tdz = mdz - msz;
-  for (let i = 0; i < n; i++) {
-    const ex = src[i].x + tdx - dst[i].x;
-    const ey = src[i].y + tdy - dst[i].y;
-    const ez = src[i].z + tdz - dst[i].z;
-    transErr += ex * ex + ey * ey + ez * ez;
+  // Strict aerial gravity guard: NEVER allow pitch/roll tilt > 12 deg (cos(12 deg) ≈ 0.9781)
+  if (!Number.isFinite(R3[4]) || R3[4] < 0.978) {
+    return upright;
   }
 
-  const best = candA.err <= candB.err ? candA : candB;
-  if (best.err > transErr * 1.01 + 1e-6 || best.R[4] < 0.35) {
-    return { scale: 1, R: identity, tx: tdx, ty: tdy, tz: tdz };
+  let traceRtH = 0;
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      traceRtH += R3[r * 3 + c] * H[r * 3 + c];
+    }
+  }
+  const rawScale3 = traceRtH / varSrc;
+  if (!Number.isFinite(rawScale3) || rawScale3 < 0.8 || rawScale3 > 1.25) {
+    return upright;
   }
 
-  const tx = mdx - best.s * (best.R[0] * msx + best.R[1] * msy + best.R[2] * msz);
-  const ty = mdy - best.s * (best.R[3] * msx + best.R[4] * msy + best.R[5] * msz);
-  const tz = mdz - best.s * (best.R[6] * msx + best.R[7] * msy + best.R[8] * msz);
-  return { scale: best.s, R: best.R, tx, ty, tz };
+  const tx3 = idx - rawScale3 * (R3[0] * isx + R3[1] * isy + R3[2] * isz);
+  const ty3 = idy - rawScale3 * (R3[3] * isx + R3[4] * isy + R3[5] * isz);
+  const tz3 = idz - rawScale3 * (R3[6] * isx + R3[7] * isy + R3[8] * isz);
+
+  // Verify 7-DoF actually improves inlier 3D fit over upright 4-DoF
+  let err4 = 0;
+  let err3 = 0;
+  for (const k of inliers) {
+    const p = src[k];
+    const q = dst[k];
+    const ex4 = upright.scale * (upright.R[0] * p.x + upright.R[1] * p.y + upright.R[2] * p.z) + upright.tx - q.x;
+    const ey4 = upright.scale * (upright.R[3] * p.x + upright.R[4] * p.y + upright.R[5] * p.z) + upright.ty - q.y;
+    const ez4 = upright.scale * (upright.R[6] * p.x + upright.R[7] * p.y + upright.R[8] * p.z) + upright.tz - q.z;
+    err4 += ex4 * ex4 + ey4 * ey4 + ez4 * ez4;
+
+    const ex3 = rawScale3 * (R3[0] * p.x + R3[1] * p.y + R3[2] * p.z) + tx3 - q.x;
+    const ey3 = rawScale3 * (R3[3] * p.x + R3[4] * p.y + R3[5] * p.z) + ty3 - q.y;
+    const ez3 = rawScale3 * (R3[6] * p.x + R3[7] * p.y + R3[8] * p.z) + tz3 - q.z;
+    err3 += ex3 * ex3 + ey3 * ey3 + ez3 * ez3;
+  }
+
+  if (err3 > err4 * 0.99 + 1e-6) {
+    return upright;
+  }
+
+  return { scale: rawScale3, R: R3, tx: tx3, ty: ty3, tz: tz3 };
 }
 
 

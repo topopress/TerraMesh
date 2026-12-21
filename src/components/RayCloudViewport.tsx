@@ -1304,7 +1304,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const grp = refs.camerasGroup;
     while (grp.children.length > 0) grp.remove(grp.children[0]);
 
-    if (images.length === 0) {
+    const enabledImages = images.filter((img) => img.enabled !== false);
+    if (enabledImages.length === 0) {
       refs.requestRender();
       return;
     }
@@ -1312,7 +1313,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     const span = Math.max(60, terrain.widthM, terrain.depthM);
     const camScale = Math.max(0.6, Math.min(3.2, span / 160));
 
-    const pathPts = images.map((img) => new THREE.Vector3(img.localX, img.localY, img.localZ));
+    const pathPts = enabledImages.map((img) => new THREE.Vector3(img.localX, img.localY, img.localZ));
     const pathGeom = new THREE.BufferGeometry().setFromPoints(pathPts);
     grp.add(
       new THREE.Line(
@@ -1345,7 +1346,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     });
 
     const rotMat4 = new THREE.Matrix4();
-    for (const img of images) {
+    for (const img of enabledImages) {
       const rig = new THREE.Group();
       rig.position.set(img.localX, img.localY, img.localZ);
       // Full 6-DoF orientation: R_rig = R_w2c^T * R_nadir maps local (Right, -Optical, Down) into world frame
@@ -1505,7 +1506,12 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
         (compX === undefined || compY === undefined || compZ === undefined) &&
         gcp.marks.length >= 2
       ) {
-        const est = triangulateGcpFromMarks(gcp.marks, images, sceneGroundY, droneCamera);
+        const est = triangulateGcpFromMarks(
+          gcp.marks,
+          images.filter((i) => i.enabled !== false),
+          sceneGroundY,
+          droneCamera
+        );
         if (est) {
           compX = est.localX;
           compY = est.localY;
@@ -1568,7 +1574,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
         // 4. CAMERA OBSERVATION RAYS converging onto the Clicked Target Location
         for (const mark of gcp.marks) {
-          const cam = images.find((i) => i.id === mark.imageId);
+          const cam = images.find((i) => i.id === mark.imageId && i.enabled !== false);
           if (!cam) continue;
           if (isSelected) {
             selectedRayCoords.push(compX, compY, compZ, cam.localX, cam.localY, cam.localZ);
@@ -1579,7 +1585,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       } else if (isSelected && completedSteps.step1 && gcp.marks.length > 0) {
         // Single-mark ray preview before a 2nd click triangulates the target
         for (const mark of gcp.marks) {
-          const cam = images.find((i) => i.id === mark.imageId);
+          const cam = images.find((i) => i.id === mark.imageId && i.enabled !== false);
           if (!cam) continue;
           selectedRayCoords.push(
             gcp.localX,

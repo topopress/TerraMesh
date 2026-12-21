@@ -58,6 +58,7 @@ import { NewProjectWizard, type NewProjectWizardResult } from './components/NewP
 import { RayCloudViewport, type RayCloudLayersState } from './components/RayCloudViewport';
 import { OrthomosaicView } from './components/OrthomosaicView';
 import { GCPManagerView } from './components/GCPManagerView';
+import { ImagePropertiesView } from './components/ImagePropertiesView';
 import { CalibrationAndCRSView } from './components/CalibrationAndCRSView';
 import { ExportAndBuildView } from './components/ExportAndBuildView';
 import { ProcessingBar } from './components/ProcessingBar';
@@ -303,10 +304,18 @@ export default function App() {
       return;
     }
 
-    const hasPixels = currentImages.some((im) => Boolean(im.previewUrl));
+    const enabledImgs = currentImages.filter((im) => im.enabled !== false);
+    if (enabledImgs.length < 2) {
+      setStatusDetail(
+        'At least 2 enabled images are required to process. Enable images in the Images tab.'
+      );
+      return;
+    }
+
+    const hasPixels = enabledImgs.some((im) => Boolean(im.previewUrl));
     if (!hasPixels) {
       setStatusDetail(
-        'Original image files are not attached to this saved snapshot. Re-add your drone photos in Export -> Add Drone Images to run processing.'
+        'Original image files are not attached to this saved snapshot. Re-add your drone photos in Images or Export to run processing.'
       );
       return;
     }
@@ -841,6 +850,11 @@ export default function App() {
     }
   };
 
+  const enabledImageCount = useMemo(
+    () => images.filter((im) => im.enabled !== false).length,
+    [images]
+  );
+
   const markedControlGcpCount = useMemo(
     () => gcps.filter((g) => g.type !== 'checkpoint' && g.marks.length >= 2).length,
     [gcps]
@@ -905,6 +919,7 @@ export default function App() {
     { id: 'raycloud', label: 'rayCloud' },
     { id: 'orthomosaic', label: 'Mosaic Editor' },
     { id: 'gcps', label: 'GCP / MTP' },
+    { id: 'images', label: 'Images' },
     { id: 'calibration', label: 'Camera & CRS' },
     { id: 'export', label: 'Export' },
   ];
@@ -1011,8 +1026,8 @@ export default function App() {
                 <div className="space-y-1.5">
                   <div className="text-[11px] font-semibold text-slate-400 px-1">Layers</div>
 
-                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
-                    <span className="inline-flex items-center gap-2 text-slate-200">
+                  <div className="flex items-center justify-between gap-1 px-2 py-1.5 rounded hover:bg-[#18212f]">
+                    <label className="inline-flex items-center gap-2 text-slate-200 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={layers.cameras}
@@ -1021,9 +1036,23 @@ export default function App() {
                       />
                       <Camera className="w-3.5 h-3.5 text-sky-400" />
                       Cameras
-                    </span>
-                    <span className="font-mono text-[10px] text-slate-500">{images.length}</span>
-                  </label>
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                        {enabledImageCount < images.length
+                          ? `${enabledImageCount}/${images.length}`
+                          : images.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('images')}
+                        className="px-1.5 py-0.5 rounded bg-[#1f2937] hover:bg-amber-500/20 text-[10px] text-slate-300 hover:text-amber-300 transition-colors"
+                        title="Open Image Properties Editor"
+                      >
+                        Edit
+                      </button>
+                    </div>
+                  </div>
 
                   <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded hover:bg-[#18212f] cursor-pointer">
                     <span
@@ -1269,6 +1298,18 @@ export default function App() {
               siteCalibration={siteCalibration}
               unitSystem={unitSystem}
               camera={camera}
+            />
+          )}
+
+          {activeTab === 'images' && (
+            <ImagePropertiesView
+              images={images}
+              terrain={terrain}
+              activeCRS={activeCRS}
+              siteCalibration={siteCalibration}
+              unitSystem={unitSystem}
+              onUpdateImages={setImages}
+              onUploadDroneFiles={handleUploadDroneFiles}
             />
           )}
 

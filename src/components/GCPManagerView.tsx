@@ -880,12 +880,17 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     [gcps, activeGcp]
   );
 
+  const enabledImages = useMemo(
+    () => images.filter((img) => img.enabled !== false),
+    [images]
+  );
+
   // Compute un-reoptimized scene ground elevation and average camera altitude so GCPs
   // with large barometer-vs-survey vertical offsets still project cleanly into overlapping images.
   const { sceneGroundY, meanCamY } = useMemo(() => {
     let sumCamY = 0;
-    for (const img of images) sumCamY += img.localY;
-    const avgCamY = images.length > 0 ? sumCamY / images.length : 80;
+    for (const img of enabledImages) sumCamY += img.localY;
+    const avgCamY = enabledImages.length > 0 ? sumCamY / enabledImages.length : 80;
 
     let groundY = 0;
     if (terrain.tiePointCount > 0) {
@@ -904,7 +909,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     }
     return { sceneGroundY: groundY, meanCamY: avgCamY };
   }, [
-    images,
+    enabledImages,
     terrain.tiePointCount,
     terrain.tiePointPositions,
     terrain.pointCloudCount,
@@ -938,7 +943,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     for (const g of gcps) {
       const anchor = getGcpProjectionAnchor(g);
       let count = 0;
-      for (const img of images) {
+      for (const img of enabledImages) {
         if (
           g.marks.some((m) => m.imageId === img.id) ||
           projectWorldToDroneImage(anchor.x, anchor.y, anchor.z, img, camera) !== null
@@ -949,7 +954,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       map.set(g.id, count);
     }
     return map;
-  }, [gcps, images, camera, getGcpProjectionAnchor]);
+  }, [gcps, enabledImages, camera, getGcpProjectionAnchor]);
 
   const [patchZoom, setPatchZoom] = useState(4.0);
   const [globalZoomVersion, setGlobalZoomVersion] = useState(0);
@@ -1009,7 +1014,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
 
   const csvInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Compute all images where the selected GCP should be visible (plus any already marked)
+  // Compute all enabled images where the selected GCP should be visible (plus any already marked)
   const candidateEntries = useMemo(() => {
     if (!activeGcp) return [];
 
@@ -1020,7 +1025,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
 
     const anchor = getGcpProjectionAnchor(activeGcp);
 
-    const allWithProj = images.map((img) => {
+    const allWithProj = enabledImages.map((img) => {
       const predictedProj = projectWorldToDroneImage(
         anchor.x,
         anchor.y,
@@ -1040,7 +1045,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       return allWithProj;
     }
     return overlapping;
-  }, [activeGcp, images, showAllProjectImages, camera, getGcpProjectionAnchor]);
+  }, [activeGcp, enabledImages, showAllProjectImages, camera, getGcpProjectionAnchor]);
 
   const overlappingExactCount = useMemo(() => {
     if (!activeGcp) return 0;
@@ -1083,10 +1088,10 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
   const buildMarkPatch = useCallback(
     (gcp: GroundControlPoint, updatedMarks: GCPImageMark[]): Partial<GroundControlPoint> => {
       if (updatedMarks.length >= 2) {
-        const est = triangulateGcpFromMarks(updatedMarks, images, sceneGroundY, camera);
+        const est = triangulateGcpFromMarks(updatedMarks, enabledImages, sceneGroundY, camera);
         if (est) {
           const recomputedMarks = updatedMarks.map((m) => {
-            const img = images.find((i) => i.id === m.imageId);
+            const img = enabledImages.find((i) => i.id === m.imageId);
             if (!img) return m;
             const pred = projectWorldToDroneImage(est.localX, est.localY, est.localZ, img, camera);
             if (!pred) return m;
@@ -1119,7 +1124,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         errorZm: 0,
       };
     },
-    [images, sceneGroundY, camera]
+    [enabledImages, sceneGroundY, camera]
   );
 
   const handlePlaceMark = useCallback(

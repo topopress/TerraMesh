@@ -1,4 +1,4 @@
-export type WorkspaceTab = 'raycloud' | 'orthomosaic' | 'gcps' | 'calibration' | 'export';
+export type WorkspaceTab = 'raycloud' | 'orthomosaic' | 'gcps' | 'images' | 'calibration' | 'export';
 
 export type UnitSystem = 'metric' | 'us_ft';
 
@@ -90,6 +90,7 @@ export interface DroneImage {
   relativeAltitudeM?: number;
   cameraModel: string;
   timestamp: string;
+  enabled?: boolean; // Defaults to true when omitted; false excludes image from Steps 1-3 & Reoptimize
   calibrated: boolean;
   previewUrl?: string; // Data URL for uploaded real drone image
   isUserUpload?: boolean;
