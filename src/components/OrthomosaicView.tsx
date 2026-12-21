@@ -49,7 +49,9 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
   step3Complete,
   onRunStep3Now,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [viewportSize, setViewportSize] = useState({ width: 1200, height: 760 });
   const [layerMode, setLayerMode] = useState<'rgb' | 'dsm' | 'hillshade'>('rgb');
   const [showContours, setShowContours] = useState(true);
   const [showGcps, setShowGcps] = useState(true);
@@ -61,17 +63,55 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
   const [cursorLocal, setCursorLocal] = useState<{ x: number; z: number } | null>(null);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
 
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.max(320, Math.round(rect.width));
+      const nextH = Math.max(240, Math.round(rect.height));
+      setViewportSize((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+      );
+    };
+    syncSize();
+    const observer = new ResizeObserver(syncSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [step3Complete]);
+
   const baseRaster = useMemo(() => {
-    const rw = terrain.orthoWidth ?? 1120;
+    // Render RGB at full native Step 3 resolution (up to 8192x8192); cap DSM/Hillshade at 2048px for snappy switching
+    const rw =
+      layerMode === 'rgb'
+        ? terrain.orthoWidth ?? 2048
+        : Math.min(2048, terrain.orthoWidth ?? 1600);
     const rh =
-      terrain.orthoHeight ??
-      Math.max(256, Math.min(1440, Math.round((rw * terrain.depthM) / Math.max(1, terrain.widthM))));
+      layerMode === 'rgb' && terrain.orthoWidth && terrain.orthoHeight
+        ? terrain.orthoHeight
+        : Math.max(256, Math.round((rw * terrain.depthM) / Math.max(1, terrain.widthM)));
     return renderTransparentOrthomosaicCanvas(terrain, layerMode, rw, rh, {
       transparentOutside: transparentMask,
       opaqueBackgroundHex: '#0a0e14',
       images,
     });
   }, [terrain, layerMode, transparentMask, images]);
+
+  const actualGsdCmPx = useMemo(() => {
+    const pxW = terrain.orthoWidth ?? baseRaster.width;
+    return (terrain.widthM / Math.max(1, pxW)) * 100;
+  }, [terrain.widthM, terrain.orthoWidth, baseRaster.width]);
+
+  const getBaseFitDimensions = (w: number, h: number) => {
+    const aspect = baseRaster.width / Math.max(1, baseRaster.height);
+    let fitW = w * 0.92;
+    let fitH = fitW / aspect;
+    if (fitH > h * 0.9) {
+      fitH = h * 0.9;
+      fitW = fitH * aspect;
+    }
+    return { fitW, fitH };
+  };
 
   useEffect(() => {
     if (!step3Complete) return;
@@ -80,43 +120,76 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const w = canvas.width;
-    const h = canvas.height;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = viewportSize.width;
+    const h = viewportSize.height;
+    const targetBackingW = Math.max(1, Math.round(w * dpr));
+    const targetBackingH = Math.max(1, Math.round(h * dpr));
+    if (canvas.width !== targetBackingW || canvas.height !== targetBackingH) {
+      canvas.width = targetBackingW;
+      canvas.height = targetBackingH;
+    }
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#0a0e14';
     ctx.fillRect(0, 0, w, h);
 
-    const aspect = baseRaster.width / baseRaster.height;
-    let drawW = w * 0.92;
-    let drawH = drawW / aspect;
-    if (drawH > h * 0.9) {
-      drawH = h * 0.9;
-      drawW = drawH * aspect;
-    }
-    drawW *= zoom;
-    drawH *= zoom;
-
+    const { fitW, fitH } = getBaseFitDimensions(w, h);
+    const drawW = fitW * zoom;
+    const drawH = fitH * zoom;
     const originX = (w - drawW) / 2 + pan.x;
     const originY = (h - drawH) / 2 + pan.y;
 
-    // Subtle transparency checkerboard behind the GeoTIFF extent so alpha transparency is unmistakable
-    if (transparentMask) {
+    // Clipped visible destination rectangle (fast 60 FPS even at 24x zoom on 8192x8192 orthomosaics!)
+    const visX0 = Math.max(0, originX);
+    const visY0 = Math.max(0, originY);
+    const visX1 = Math.min(w, originX + drawW);
+    const visY1 = Math.min(h, originY + drawH);
+
+    // Subtle transparency checkerboard behind only the visible GeoTIFF extent
+    if (transparentMask && visX1 > visX0 && visY1 > visY0) {
       ctx.save();
       ctx.beginPath();
-      ctx.rect(originX, originY, drawW, drawH);
+      ctx.rect(visX0, visY0, visX1 - visX0, visY1 - visY0);
       ctx.clip();
       const tile = 14;
-      for (let y = originY; y < originY + drawH; y += tile) {
-        for (let x = originX; x < originX + drawW; x += tile) {
-          const even = (Math.floor((x - originX) / tile) + Math.floor((y - originY) / tile)) % 2 === 0;
-          ctx.fillStyle = even ? '#131922' : '#1b2330';
+      const startCol = Math.floor((visX0 - originX) / tile);
+      const endCol = Math.ceil((visX1 - originX) / tile);
+      const startRow = Math.floor((visY0 - originY) / tile);
+      const endRow = Math.ceil((visY1 - originY) / tile);
+      for (let r = startRow; r <= endRow; r++) {
+        const y = originY + r * tile;
+        for (let c = startCol; c <= endCol; c++) {
+          const x = originX + c * tile;
+          ctx.fillStyle = (c + r) % 2 === 0 ? '#131922' : '#1b2330';
           ctx.fillRect(x, y, tile, tile);
         }
       }
       ctx.restore();
     }
 
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(baseRaster, originX, originY, drawW, drawH);
+    if (visX1 > visX0 && visY1 > visY0) {
+      const sx0 = ((visX0 - originX) / drawW) * baseRaster.width;
+      const sy0 = ((visY0 - originY) / drawH) * baseRaster.height;
+      const sx1 = ((visX1 - originX) / drawW) * baseRaster.width;
+      const sy1 = ((visY1 - originY) / drawH) * baseRaster.height;
+
+      // Keep smooth high-quality resampling until >3x native source pixel zoom, then show crisp true pixels
+      const screenPxPerOrthoPx = ((drawW * dpr) / Math.max(1, baseRaster.width));
+      ctx.imageSmoothingEnabled = screenPxPerOrthoPx < 3.5;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        baseRaster,
+        sx0,
+        sy0,
+        Math.max(0.01, sx1 - sx0),
+        Math.max(0.01, sy1 - sy0),
+        visX0,
+        visY0,
+        visX1 - visX0,
+        visY1 - visY0
+      );
+    }
 
     ctx.strokeStyle = 'rgba(255,255,255,0.16)';
     ctx.lineWidth = 1;
@@ -138,23 +211,25 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
           ctx.lineTo(p.sx, p.sy);
         }
         ctx.strokeStyle = c.isMajor ? 'rgba(245, 158, 11, 0.92)' : 'rgba(241, 245, 249, 0.36)';
-        ctx.lineWidth = c.isMajor ? 1.6 : 0.85;
+        ctx.lineWidth = c.isMajor ? 1.5 : 0.85;
         ctx.stroke();
 
         if (c.isMajor && c.points.length >= 10) {
           const mid = c.points[Math.floor(c.points.length / 2)];
           const mp = worldToScreen(mid.x, mid.z);
-          const elevDisp =
-            unitSystem === 'us_ft'
-              ? `${(c.elevationM * METERS_TO_US_FT).toFixed(0)}'`
-              : `${c.elevationM.toFixed(0)}m`;
-          ctx.font = '600 10px "IBM Plex Mono", monospace';
-          ctx.fillStyle = 'rgba(13, 17, 23, 0.85)';
-          ctx.fillRect(mp.sx - 18, mp.sy - 7, 36, 13);
-          ctx.fillStyle = '#fbbf24';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(elevDisp, mp.sx, mp.sy);
+          if (mp.sx >= -40 && mp.sx <= w + 40 && mp.sy >= -20 && mp.sy <= h + 20) {
+            const elevDisp =
+              unitSystem === 'us_ft'
+                ? `${(c.elevationM * METERS_TO_US_FT).toFixed(0)}'`
+                : `${c.elevationM.toFixed(0)}m`;
+            ctx.font = '600 10px "IBM Plex Mono", monospace';
+            ctx.fillStyle = 'rgba(13, 17, 23, 0.85)';
+            ctx.fillRect(mp.sx - 18, mp.sy - 7, 36, 13);
+            ctx.fillStyle = '#fbbf24';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(elevDisp, mp.sx, mp.sy);
+          }
         }
       }
     }
@@ -162,6 +237,7 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
     if (showGcps) {
       for (const gcp of gcps) {
         const sp = worldToScreen(gcp.localX, gcp.localZ);
+        if (sp.sx < -80 || sp.sx > w + 80 || sp.sy < -40 || sp.sy > h + 40) continue;
         const col = gcp.type === 'checkpoint' ? '#a78bfa' : '#14b8a6';
         ctx.beginPath();
         ctx.arc(sp.sx, sp.sy, 6.5, 0, Math.PI * 2);
@@ -190,7 +266,20 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
         ctx.fillText(gcp.label, sp.sx + 15, sp.sy);
       }
     }
-  }, [step3Complete, baseRaster, contours, gcps, showContours, showGcps, transparentMask, zoom, pan, terrain, unitSystem]);
+  }, [
+    step3Complete,
+    baseRaster,
+    viewportSize,
+    contours,
+    gcps,
+    showContours,
+    showGcps,
+    transparentMask,
+    zoom,
+    pan,
+    terrain,
+    unitSystem,
+  ]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -204,22 +293,16 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
     }
 
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const cx = (e.clientX - rect.left) * scaleX;
-    const cy = (e.clientY - rect.top) * scaleY;
+    const cx = e.clientX - rect.left;
+    const cy = e.clientY - rect.top;
+    const w = viewportSize.width;
+    const h = viewportSize.height;
 
-    const aspect = baseRaster.width / baseRaster.height;
-    let drawW = canvas.width * 0.92;
-    let drawH = drawW / aspect;
-    if (drawH > canvas.height * 0.9) {
-      drawH = canvas.height * 0.9;
-      drawW = drawH * aspect;
-    }
-    drawW *= zoom;
-    drawH *= zoom;
-    const originX = (canvas.width - drawW) / 2 + pan.x;
-    const originY = (canvas.height - drawH) / 2 + pan.y;
+    const { fitW, fitH } = getBaseFitDimensions(w, h);
+    const drawW = fitW * zoom;
+    const drawH = fitH * zoom;
+    const originX = (w - drawW) / 2 + pan.x;
+    const originY = (h - drawH) / 2 + pan.y;
 
     const u = (cx - originX) / drawW;
     const v = (cy - originY) / drawH;
@@ -231,6 +314,27 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
     } else {
       setCursorLocal(null);
     }
+  };
+
+  const handleWheelZoom = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const cx = viewportSize.width / 2;
+    const cy = viewportSize.height / 2;
+
+    const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+    const nextZoom = Math.max(0.5, Math.min(24, Number((zoom * factor).toFixed(3))));
+    const ratio = nextZoom / zoom;
+
+    setZoom(nextZoom);
+    setPan((prev) => ({
+      x: mx - cx - (mx - cx - prev.x) * ratio,
+      y: my - cy - (my - cy - prev.y) * ratio,
+    }));
   };
 
   const cursorCRS = useMemo(() => {
@@ -302,6 +406,11 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
     );
   }
 
+  const gsdDisplay =
+    unitSystem === 'us_ft'
+      ? `${(actualGsdCmPx / 2.54).toFixed(2)} in/px`
+      : `${actualGsdCmPx.toFixed(2)} cm/px`;
+
   return (
     <div className="flex flex-col w-full h-full bg-[#0d1117]">
       {/* Mosaic Editor Toolbar */}
@@ -368,17 +477,19 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-0.5 bg-[#0d1117] rounded p-0.5 border border-white/8">
             <button
-              onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.25).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.max(0.5, Number((z / 1.35).toFixed(2))))}
               className="p-1 text-slate-300 hover:text-white"
+              title="Zoom Out"
             >
               <Minus className="w-3.5 h-3.5" />
             </button>
-            <span className="px-1.5 text-[11px] font-mono text-slate-300 tabular-nums">
+            <span className="px-1.5 text-[11px] font-mono text-slate-300 tabular-nums min-w-[46px] text-center">
               {Math.round(zoom * 100)}%
             </span>
             <button
-              onClick={() => setZoom((z) => Math.min(4.5, Number((z + 0.25).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.min(24, Number((z * 1.35).toFixed(2))))}
               className="p-1 text-slate-300 hover:text-white"
+              title="Zoom In"
             >
               <Plus className="w-3.5 h-3.5" />
             </button>
@@ -388,6 +499,7 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
                 setPan({ x: 0, y: 0 });
               }}
               className="p-1 text-slate-300 hover:text-white"
+              title="Reset View"
             >
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
@@ -414,11 +526,9 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
       </div>
 
       {/* Interactive Map Canvas */}
-      <div className="relative flex-1 overflow-hidden">
+      <div ref={containerRef} className="relative flex-1 overflow-hidden">
         <canvas
           ref={canvasRef}
-          width={1400}
-          height={860}
           onMouseDown={(e) => {
             setDragging(true);
             dragStartRef.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
@@ -429,12 +539,8 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
             setCursorLocal(null);
           }}
           onMouseMove={handleMouseMove}
-          onWheel={(e) => {
-            e.preventDefault();
-            const delta = e.deltaY < 0 ? 0.15 : -0.15;
-            setZoom((z) => Math.max(0.6, Math.min(5, Number((z + delta).toFixed(2)))));
-          }}
-          className={`w-full h-full object-contain ${dragging ? 'cursor-grabbing' : 'cursor-crosshair'}`}
+          onWheel={handleWheelZoom}
+          className={`w-full h-full block ${dragging ? 'cursor-grabbing' : 'cursor-crosshair'}`}
         />
 
         <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
@@ -447,31 +553,41 @@ export const OrthomosaicView: React.FC<OrthomosaicViewProps> = ({
             </span>
           </div>
 
-          {layerMode === 'dsm' && (
-            <div className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded bg-[#141a23]/95 border border-white/10 text-[11px] font-mono tabular-nums">
-              <span className="text-slate-400">
-                {(
-                  (terrain.baseElevationM + terrain.minElevM) *
-                  (unitSystem === 'us_ft' ? METERS_TO_US_FT : 1)
-                ).toFixed(1)}
-                {unitSystem === 'us_ft' ? ' ft' : ' m'}
+          <div className="flex items-center gap-2">
+            <div className="pointer-events-auto inline-flex items-center gap-2 px-3 py-1.5 rounded bg-[#141a23]/95 border border-white/10 text-[11px] font-mono text-slate-300 tabular-nums">
+              <span className="text-slate-400">Ortho</span>
+              <span className="text-slate-100">
+                {baseRaster.width}×{baseRaster.height} px
               </span>
-              <div
-                className="w-28 h-2 rounded-sm"
-                style={{
-                  background:
-                    'linear-gradient(90deg, #1e3a8a 0%, #0d9488 25%, #84a95c 50%, #d99236 75%, #e2e8f0 100%)',
-                }}
-              />
-              <span className="text-slate-200">
-                {(
-                  (terrain.baseElevationM + terrain.maxElevM) *
-                  (unitSystem === 'us_ft' ? METERS_TO_US_FT : 1)
-                ).toFixed(1)}
-                {unitSystem === 'us_ft' ? ' ft' : ' m'}
-              </span>
+              <span className="text-teal-400">{gsdDisplay}</span>
             </div>
-          )}
+
+            {layerMode === 'dsm' && (
+              <div className="pointer-events-auto flex items-center gap-2 px-3 py-1.5 rounded bg-[#141a23]/95 border border-white/10 text-[11px] font-mono tabular-nums">
+                <span className="text-slate-400">
+                  {(
+                    (terrain.baseElevationM + terrain.minElevM) *
+                    (unitSystem === 'us_ft' ? METERS_TO_US_FT : 1)
+                  ).toFixed(1)}
+                  {unitSystem === 'us_ft' ? ' ft' : ' m'}
+                </span>
+                <div
+                  className="w-28 h-2 rounded-sm"
+                  style={{
+                    background:
+                      'linear-gradient(90deg, #1e3a8a 0%, #0d9488 25%, #84a95c 50%, #d99236 75%, #e2e8f0 100%)',
+                  }}
+                />
+                <span className="text-slate-200">
+                  {(
+                    (terrain.baseElevationM + terrain.maxElevM) *
+                    (unitSystem === 'us_ft' ? METERS_TO_US_FT : 1)
+                  ).toFixed(1)}
+                  {unitSystem === 'us_ft' ? ' ft' : ' m'}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

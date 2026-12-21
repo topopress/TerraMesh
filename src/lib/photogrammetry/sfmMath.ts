@@ -1439,8 +1439,8 @@ export function triangulateTrack6DoF(
   if (!Number.isFinite(px) || !Number.isFinite(py) || !Number.isFinite(pz)) return null;
 
   const meanCamY = rays.reduce((s, r) => s + r.cy, 0) / rays.length;
-  const nominalAgl = Math.max(10, meanCamY - fallbackGroundY);
-  if (py < fallbackGroundY - Math.max(180, nominalAgl * 3.0) || py > meanCamY - 3.0) {
+  const nominalAgl = Math.max(15, Math.abs(meanCamY - fallbackGroundY));
+  if (py < meanCamY - Math.max(2500, nominalAgl * 4.0) || py > meanCamY - 1.5) {
     return null;
   }
 
@@ -1626,6 +1626,7 @@ export function runLevenbergMarquardtBBA(params: {
   huberDeltaPx?: number;
   gpsWeightScale?: number;
   intrinsicsPriorScale?: number;
+  gcpWeight?: number;
 }): { meanReprojPx: number } {
   const {
     poses,
@@ -1681,7 +1682,7 @@ export function runLevenbergMarquardtBBA(params: {
   // GPS soft prior anchors global position, metric scale & levelness while letting individual cameras clean +/-2m GPS jitter
   const wGpsXY = hasRealGpsLayout ? 0.35 * gpsScale : 0;
   const wGpsZ = hasRealGpsLayout ? 0.22 * gpsScale : 0;
-  const wGcp = 40.0;
+  const wGcp = params.gcpWeight ?? 40.0;
   // Mild physical intrinsics prior so k1/k2/fx converge freely to true lens distortion without unobservable blowup
   const wFx = (6.0 * intrPriorScale) / (initFx * initFx);
   const wCxCy = 350.0 * intrPriorScale;
@@ -2473,4 +2474,145 @@ export function runGuidedEpipolarRematch(
 
   return matches;
 }
+
+/**
+ * Exact 7-DoF Helmert / Umeyama similarity transform (scale, proper SO(3) rotation R, translation t)
+ * mapping 3D source points (e.g. triangulated image-marked GCPs) onto true surveyed 3D GCP coordinates.
+ * Handles 1-point (3-DoF shift), 2-point (yaw + scale + 3D shift), and 3+ point (full 7-DoF with
+ * planar aerial +Y-up disambiguation) robustly.
+ */
+export function solveSimilarityTransform3D(
+  src: Array<{ x: number; y: number; z: number }>,
+  dst: Array<{ x: number; y: number; z: number }>
+): { scale: number; R: Mat3; tx: number; ty: number; tz: number } {
+  const n = Math.min(src.length, dst.length);
+  const identity: Mat3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  if (n === 0) return { scale: 1, R: identity, tx: 0, ty: 0, tz: 0 };
+
+  let msx = 0, msy = 0, msz = 0;
+  let mdx = 0, mdy = 0, mdz = 0;
+  for (let i = 0; i < n; i++) {
+    msx += src[i].x; msy += src[i].y; msz += src[i].z;
+    mdx += dst[i].x; mdy += dst[i].y; mdz += dst[i].z;
+  }
+  msx /= n; msy /= n; msz /= n;
+  mdx /= n; mdy /= n; mdz /= n;
+
+  // 1 GCP: exact 3-DoF translation (shifts X, Y elevation, Z directly onto the GCP)
+  if (n === 1) {
+    return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
+  }
+
+  // 2 GCPs: exact horizontal yaw + metric scale + 3D translation (preserves level horizon)
+  if (n === 2) {
+    const sx = src[1].x - src[0].x;
+    const sz = src[1].z - src[0].z;
+    const dx = dst[1].x - dst[0].x;
+    const dz = dst[1].z - dst[0].z;
+    const lenSrc = Math.hypot(sx, sz);
+    const lenDst = Math.hypot(dx, dz);
+    if (lenSrc < 1.0 || lenDst < 1.0) {
+      return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
+    }
+    const scale = Math.max(0.75, Math.min(1.35, lenDst / lenSrc));
+    const angSrc = Math.atan2(sz, sx);
+    const angDst = Math.atan2(dz, dx);
+    const dAng = angDst - angSrc;
+    const c = Math.cos(dAng);
+    const s = Math.sin(dAng);
+    const R: Mat3 = [c, 0, -s, 0, 1, 0, s, 0, c];
+    const tx = mdx - scale * (R[0] * msx + R[1] * msy + R[2] * msz);
+    const ty = mdy - scale * (R[3] * msx + R[4] * msy + R[5] * msz);
+    const tz = mdz - scale * (R[6] * msx + R[7] * msy + R[8] * msz);
+    return { scale, R, tx, ty, tz };
+  }
+
+  // >= 3 GCPs: Exact Umeyama / Kabsch 7-DoF Helmert similarity transform
+  let varSrc = 0;
+  const H: Mat3 = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const px = src[i].x - msx;
+    const py = src[i].y - msy;
+    const pz = src[i].z - msz;
+    const qx = dst[i].x - mdx;
+    const qy = dst[i].y - mdy;
+    const qz = dst[i].z - mdz;
+    varSrc += px * px + py * py + pz * pz;
+
+    H[0] += qx * px; H[1] += qx * py; H[2] += qx * pz;
+    H[3] += qy * px; H[4] += qy * py; H[5] += qy * pz;
+    H[6] += qz * px; H[7] += qz * py; H[8] += qz * pz;
+  }
+
+  if (varSrc < 1e-3) {
+    return { scale: 1, R: identity, tx: mdx - msx, ty: mdy - msy, tz: mdz - msz };
+  }
+
+  const { U, V } = svd3x3(H);
+  const Vt = mat3Transpose(V);
+
+  const detMat3 = (M: Mat3) =>
+    M[0] * (M[4] * M[8] - M[5] * M[7]) -
+    M[1] * (M[3] * M[8] - M[5] * M[6]) +
+    M[2] * (M[3] * M[7] - M[4] * M[6]);
+
+  const buildCand = (flipCol2: boolean): { R: Mat3; s: number; err: number } => {
+    const Umod: Mat3 = [...U];
+    if (flipCol2) {
+      Umod[2] = -Umod[2]; Umod[5] = -Umod[5]; Umod[8] = -Umod[8];
+    }
+    let Rraw = mat3Mul(Umod, Vt);
+    if (detMat3(Rraw) < 0) {
+      const Ufix: Mat3 = [
+        Umod[0], Umod[1], -Umod[2],
+        Umod[3], Umod[4], -Umod[5],
+        Umod[6], Umod[7], -Umod[8],
+      ];
+      Rraw = mat3Mul(Ufix, Vt);
+    }
+    const R = orthonormalizeMat3(Rraw);
+    let traceRtH = 0;
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        traceRtH += R[r * 3 + c] * H[r * 3 + c];
+      }
+    }
+    const rawScale = traceRtH / varSrc;
+    const sc = Number.isFinite(rawScale) ? Math.max(0.75, Math.min(1.35, rawScale)) : 1.0;
+    const tx = mdx - sc * (R[0] * msx + R[1] * msy + R[2] * msz);
+    const ty = mdy - sc * (R[3] * msx + R[4] * msy + R[5] * msz);
+    const tz = mdz - sc * (R[6] * msx + R[7] * msy + R[8] * msz);
+    let err = 0;
+    for (let i = 0; i < n; i++) {
+      const ex = sc * (R[0] * src[i].x + R[1] * src[i].y + R[2] * src[i].z) + tx - dst[i].x;
+      const ey = sc * (R[3] * src[i].x + R[4] * src[i].y + R[5] * src[i].z) + ty - dst[i].y;
+      const ez = sc * (R[6] * src[i].x + R[7] * src[i].y + R[8] * src[i].z) + tz - dst[i].z;
+      err += ex * ex + ey * ey + ez * ez;
+    }
+    const penalty = R[4] < 0.35 ? 1e12 : 0;
+    return { R, s: sc, err: err + penalty };
+  };
+
+  const candA = buildCand(false);
+  const candB = buildCand(true);
+  let transErr = 0;
+  const tdx = mdx - msx, tdy = mdy - msy, tdz = mdz - msz;
+  for (let i = 0; i < n; i++) {
+    const ex = src[i].x + tdx - dst[i].x;
+    const ey = src[i].y + tdy - dst[i].y;
+    const ez = src[i].z + tdz - dst[i].z;
+    transErr += ex * ex + ey * ey + ez * ez;
+  }
+
+  const best = candA.err <= candB.err ? candA : candB;
+  if (best.err > transErr * 1.01 + 1e-6 || best.R[4] < 0.35) {
+    return { scale: 1, R: identity, tx: tdx, ty: tdy, tz: tdz };
+  }
+
+  const tx = mdx - best.s * (best.R[0] * msx + best.R[1] * msy + best.R[2] * msz);
+  const ty = mdy - best.s * (best.R[3] * msx + best.R[4] * msy + best.R[5] * msz);
+  const tz = mdz - best.s * (best.R[6] * msx + best.R[7] * msy + best.R[8] * msz);
+  return { scale: best.s, R: best.R, tx, ty, tz };
+}
+
 

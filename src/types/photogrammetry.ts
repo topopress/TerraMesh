@@ -120,10 +120,14 @@ export interface GroundControlPoint {
     elevation: number;
     unitLabel: string;
   };
-  // Local scene coordinates (meters relative to survey center)
+  // True surveyed local scene coordinates (meters relative to survey center & terrain.baseElevationM)
   localX: number;
   localY: number;
   localZ: number;
+  // Live triangulated 3D position computed from 2+ image target clicks (shown in rayCloud before/after Reoptimize)
+  computedLocalX?: number;
+  computedLocalY?: number;
+  computedLocalZ?: number;
   accuracyHorizM: number;
   accuracyVertM: number;
   errorXm: number;
@@ -197,6 +201,19 @@ export interface TerrainDataset {
   tiePointCount: number;
   tiePointPositions: Float32Array; // length tiePointCount * 3 (localX, localY, localZ)
   tiePointColors: Uint8Array; // length tiePointCount * 3
+  // In-memory Step 1 sparse track graph retained for Pix4Dmapper-style Reoptimize LM bundle adjustment
+  tiePointTracks?: Array<{
+    x: number;
+    y: number;
+    z: number;
+    r: number;
+    g: number;
+    b: number;
+    reprojPx: number;
+    active: boolean;
+    obs: Array<{ imgIdx: number; u: number; v: number; active: boolean }>;
+  }>;
+  reoptimizedWithGcps?: boolean;
   matchedPairsCount?: number;
   meanReprojErrorPx?: number;
   // Step 2: Dense MVS Classified Point Cloud

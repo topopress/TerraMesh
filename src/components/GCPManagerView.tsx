@@ -40,7 +40,6 @@ import {
 import {
   projectWorldToDroneImage,
   renderDroneImagePatch,
-  sampleTerrainElevation,
   triangulateGcpFromMarks,
 } from '../lib/geospatial/terrainEngine';
 
@@ -53,7 +52,7 @@ interface GCPManagerViewProps {
   onAddGcp: (gcp: GroundControlPoint) => void;
   onUpdateGcp: (id: string, patch: Partial<GroundControlPoint>) => void;
   onDeleteGcp: (id: string) => void;
-  onReoptimizeBundle: () => void;
+  onReoptimizeBundle: () => string | void;
   activeCRS: CRSDefinition;
   siteCalibration: LocalSiteCalibration;
   unitSystem: UnitSystem;
@@ -881,15 +880,68 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     [gcps, activeGcp]
   );
 
+  // Compute un-reoptimized scene ground elevation and average camera altitude so GCPs
+  // with large barometer-vs-survey vertical offsets still project cleanly into overlapping images.
+  const { sceneGroundY, meanCamY } = useMemo(() => {
+    let sumCamY = 0;
+    for (const img of images) sumCamY += img.localY;
+    const avgCamY = images.length > 0 ? sumCamY / images.length : 80;
+
+    let groundY = 0;
+    if (terrain.tiePointCount > 0) {
+      const ys: number[] = [];
+      const step = Math.max(1, Math.floor(terrain.tiePointCount / 500));
+      for (let i = 0; i < terrain.tiePointCount; i += step) {
+        const y = terrain.tiePointPositions[i * 3 + 1];
+        if (Number.isFinite(y)) ys.push(y);
+      }
+      if (ys.length > 0) {
+        ys.sort((a, b) => a - b);
+        groundY = ys[Math.floor(ys.length * 0.5)];
+      }
+    } else if (terrain.pointCloudCount > 0) {
+      groundY = (terrain.minElevM + terrain.maxElevM) * 0.5;
+    }
+    return { sceneGroundY: groundY, meanCamY: avgCamY };
+  }, [
+    images,
+    terrain.tiePointCount,
+    terrain.tiePointPositions,
+    terrain.pointCloudCount,
+    terrain.minElevM,
+    terrain.maxElevM,
+  ]);
+
+  const getGcpProjectionAnchor = useCallback(
+    (g: GroundControlPoint): { x: number; y: number; z: number } => {
+      if (
+        g.computedLocalX !== undefined &&
+        g.computedLocalY !== undefined &&
+        g.computedLocalZ !== undefined &&
+        Number.isFinite(g.computedLocalX) &&
+        Number.isFinite(g.computedLocalY) &&
+        Number.isFinite(g.computedLocalZ)
+      ) {
+        return { x: g.computedLocalX, y: g.computedLocalY, z: g.computedLocalZ };
+      }
+      if (g.localY < meanCamY - 5) {
+        return { x: g.localX, y: g.localY, z: g.localZ };
+      }
+      return { x: g.localX, y: sceneGroundY, z: g.localZ };
+    },
+    [meanCamY, sceneGroundY]
+  );
+
   // Precompute visible overlapping images count per GCP for the left-hand list
   const visibleCountByGcp = useMemo(() => {
     const map = new Map<string, number>();
     for (const g of gcps) {
+      const anchor = getGcpProjectionAnchor(g);
       let count = 0;
       for (const img of images) {
         if (
           g.marks.some((m) => m.imageId === img.id) ||
-          projectWorldToDroneImage(g.localX, g.localY, g.localZ, img, camera) !== null
+          projectWorldToDroneImage(anchor.x, anchor.y, anchor.z, img, camera) !== null
         ) {
           count++;
         }
@@ -897,7 +949,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       map.set(g.id, count);
     }
     return map;
-  }, [gcps, images, camera]);
+  }, [gcps, images, camera, getGcpProjectionAnchor]);
 
   const [patchZoom, setPatchZoom] = useState(4.0);
   const [globalZoomVersion, setGlobalZoomVersion] = useState(0);
@@ -966,11 +1018,13 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       markByImageId.set(m.imageId, m);
     }
 
+    const anchor = getGcpProjectionAnchor(activeGcp);
+
     const allWithProj = images.map((img) => {
       const predictedProj = projectWorldToDroneImage(
-        activeGcp.localX,
-        activeGcp.localY,
-        activeGcp.localZ,
+        anchor.x,
+        anchor.y,
+        anchor.z,
         img,
         camera
       );
@@ -986,7 +1040,7 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       return allWithProj;
     }
     return overlapping;
-  }, [activeGcp, images, showAllProjectImages, camera]);
+  }, [activeGcp, images, showAllProjectImages, camera, getGcpProjectionAnchor]);
 
   const overlappingExactCount = useMemo(() => {
     if (!activeGcp) return 0;
@@ -1026,6 +1080,48 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
   const activeGcpRef = useRef(activeGcp);
   activeGcpRef.current = activeGcp;
 
+  const buildMarkPatch = useCallback(
+    (gcp: GroundControlPoint, updatedMarks: GCPImageMark[]): Partial<GroundControlPoint> => {
+      if (updatedMarks.length >= 2) {
+        const est = triangulateGcpFromMarks(updatedMarks, images, sceneGroundY, camera);
+        if (est) {
+          const recomputedMarks = updatedMarks.map((m) => {
+            const img = images.find((i) => i.id === m.imageId);
+            if (!img) return m;
+            const pred = projectWorldToDroneImage(est.localX, est.localY, est.localZ, img, camera);
+            if (!pred) return m;
+            const duPx = (m.u - pred.u) * img.width;
+            const dvPx = (m.v - pred.v) * img.height;
+            return {
+              ...m,
+              reprojectionErrorPx: Number(Math.min(999, Math.hypot(duPx, dvPx)).toFixed(2)),
+            };
+          });
+          return {
+            marks: recomputedMarks,
+            computedLocalX: est.localX,
+            computedLocalY: est.localY,
+            computedLocalZ: est.localZ,
+            errorXm: Number((est.localX - gcp.localX).toFixed(4)),
+            errorYm: Number((-(est.localZ - gcp.localZ)).toFixed(4)),
+            errorZm: Number((est.localY - gcp.localY).toFixed(4)),
+          };
+        }
+      }
+
+      return {
+        marks: updatedMarks,
+        computedLocalX: undefined,
+        computedLocalY: undefined,
+        computedLocalZ: undefined,
+        errorXm: 0,
+        errorYm: 0,
+        errorZm: 0,
+      };
+    },
+    [images, sceneGroundY, camera]
+  );
+
   const handlePlaceMark = useCallback(
     (imageId: string, u: number, v: number) => {
       const gcp = activeGcpRef.current;
@@ -1033,12 +1129,13 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       const targetImg = images.find((i) => i.id === imageId);
       if (!targetImg) return;
 
-      const pred = projectWorldToDroneImage(gcp.localX, gcp.localY, gcp.localZ, targetImg, camera);
-      let reprojErrPx = 0.45;
+      const anchor = getGcpProjectionAnchor(gcp);
+      const pred = projectWorldToDroneImage(anchor.x, anchor.y, anchor.z, targetImg, camera);
+      let reprojErrPx = 0;
       if (pred) {
         const duPx = (u - pred.u) * targetImg.width;
         const dvPx = (v - pred.v) * targetImg.height;
-        reprojErrPx = Number(Math.min(25, Math.hypot(duPx, dvPx)).toFixed(2));
+        reprojErrPx = Number(Math.min(999, Math.hypot(duPx, dvPx)).toFixed(2));
       }
 
       const existingIdx = gcp.marks.findIndex((m) => m.imageId === imageId);
@@ -1057,17 +1154,9 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         updatedMarks.push(nextMark);
       }
 
-      const meanPx =
-        updatedMarks.reduce((s, m) => s + m.reprojectionErrorPx, 0) / Math.max(1, updatedMarks.length);
-      const gsdM = terrain.gsdCmPx / 100;
-      onUpdateGcp(gcp.id, {
-        marks: updatedMarks,
-        errorXm: Number((meanPx * gsdM * 0.72).toFixed(4)),
-        errorYm: Number((meanPx * gsdM * 0.68).toFixed(4)),
-        errorZm: Number((meanPx * gsdM * 1.15).toFixed(4)),
-      });
+      onUpdateGcp(gcp.id, buildMarkPatch(gcp, updatedMarks));
     },
-    [images, terrain.gsdCmPx, onUpdateGcp]
+    [images, camera, getGcpProjectionAnchor, buildMarkPatch, onUpdateGcp]
   );
 
   const handleClearMark = useCallback(
@@ -1075,19 +1164,9 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
       const gcp = activeGcpRef.current;
       if (!gcp) return;
       const updatedMarks = gcp.marks.filter((m) => m.imageId !== imageId);
-      const meanPx =
-        updatedMarks.length > 0
-          ? updatedMarks.reduce((s, m) => s + m.reprojectionErrorPx, 0) / updatedMarks.length
-          : 0.9;
-      const gsdM = terrain.gsdCmPx / 100;
-      onUpdateGcp(gcp.id, {
-        marks: updatedMarks,
-        errorXm: Number((meanPx * gsdM * 0.72).toFixed(4)),
-        errorYm: Number((meanPx * gsdM * 0.68).toFixed(4)),
-        errorZm: Number((meanPx * gsdM * 1.15).toFixed(4)),
-      });
+      onUpdateGcp(gcp.id, buildMarkPatch(gcp, updatedMarks));
     },
-    [terrain.gsdCmPx, onUpdateGcp]
+    [buildMarkPatch, onUpdateGcp]
   );
 
   const handleExpandFullFrame = useCallback((img: DroneImage) => {
@@ -1161,9 +1240,8 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         terrain.originLon,
         terrain.baseElevationM
       );
-      const cx = Math.max(-terrain.widthM / 2 + 4, Math.min(terrain.widthM / 2 - 4, local.localX));
-      const cz = Math.max(-terrain.depthM / 2 + 4, Math.min(terrain.depthM / 2 - 4, local.localZ));
 
+      // Preserve EXACT true surveyed local coordinates & elevation (never clamp or replace with terrain surface)
       return {
         id: `${idPrefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         label,
@@ -1172,14 +1250,17 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         lon,
         elevationM,
         sourceCoords,
-        localX: Number.isFinite(cx) ? cx : 0,
-        localY: sampleTerrainElevation(terrain, Number.isFinite(cx) ? cx : 0, Number.isFinite(cz) ? cz : 0),
-        localZ: Number.isFinite(cz) ? cz : 0,
+        localX: Number.isFinite(local.localX) ? local.localX : 0,
+        localY: Number.isFinite(local.localY) ? local.localY : 0,
+        localZ: Number.isFinite(local.localZ) ? local.localZ : 0,
+        computedLocalX: undefined,
+        computedLocalY: undefined,
+        computedLocalZ: undefined,
         accuracyHorizM: 0.02,
         accuracyVertM: 0.03,
-        errorXm: 0.012,
-        errorYm: 0.014,
-        errorZm: 0.021,
+        errorXm: 0,
+        errorYm: 0,
+        errorZm: 0,
         marks: [],
       };
     },
@@ -1327,15 +1408,17 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     setPendingCsv(null);
   };
 
-  // Global RMS summary across all active 3D GCPs
+  // Global RMS summary across all marked non-checkpoint GCPs
   const rmsStats = useMemo(() => {
-    const controlPts = gcps.filter((g) => g.type !== 'checkpoint');
-    if (controlPts.length === 0) return { rx: 0, ry: 0, rz: 0, totalMarks: 0 };
+    const controlPts = gcps.filter(
+      (g) => g.type !== 'checkpoint' && g.marks.length >= 2 && g.computedLocalX !== undefined
+    );
+    const totalMarks = gcps.reduce((s, g) => s + g.marks.length, 0);
+    if (controlPts.length === 0) return { rx: 0, ry: 0, rz: 0, totalMarks, markedGcpCount: 0 };
     const rx = Math.sqrt(controlPts.reduce((s, g) => s + g.errorXm * g.errorXm, 0) / controlPts.length);
     const ry = Math.sqrt(controlPts.reduce((s, g) => s + g.errorYm * g.errorYm, 0) / controlPts.length);
     const rz = Math.sqrt(controlPts.reduce((s, g) => s + g.errorZm * g.errorZm, 0) / controlPts.length);
-    const totalMarks = gcps.reduce((s, g) => s + g.marks.length, 0);
-    return { rx, ry, rz, totalMarks };
+    return { rx, ry, rz, totalMarks, markedGcpCount: controlPts.length };
   }, [gcps]);
 
   const errUnit = unitSystem === 'us_ft' ? 'ft' : 'm';
@@ -1345,12 +1428,13 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     if (!fullFrameImageId || !activeGcp) return null;
     const img = images.find((i) => i.id === fullFrameImageId);
     if (!img) return null;
+    const anchor = getGcpProjectionAnchor(activeGcp);
     return {
       img,
       mark: activeGcp.marks.find((m) => m.imageId === img.id) ?? null,
-      predictedProj: projectWorldToDroneImage(activeGcp.localX, activeGcp.localY, activeGcp.localZ, img, camera),
+      predictedProj: projectWorldToDroneImage(anchor.x, anchor.y, anchor.z, img, camera),
     };
-  }, [fullFrameImageId, activeGcp, images, camera]);
+  }, [fullFrameImageId, activeGcp, images, camera, getGcpProjectionAnchor]);
 
   const gridClass =
     gridCols === 2
@@ -1363,44 +1447,18 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
     const gcp = activeGcpRef.current;
     if (!gcp || gcp.marks.length < 2) return;
 
-    const estimated = triangulateGcpFromMarks(gcp.marks, images, gcp.localY, camera);
-    if (!estimated) return;
+    const patch = buildMarkPatch(gcp, gcp.marks);
+    if (patch.computedLocalX === undefined) return;
 
-    // Recompute reprojection residuals against the updated triangulated 3D location
-    const updatedMarks = gcp.marks.map((m) => {
-      const img = images.find((i) => i.id === m.imageId);
-      if (!img) return m;
-      const pred = projectWorldToDroneImage(estimated.localX, estimated.localY, estimated.localZ, img, camera);
-      if (!pred) return m;
-      const duPx = (m.u - pred.u) * img.width;
-      const dvPx = (m.v - pred.v) * img.height;
-      return {
-        ...m,
-        reprojectionErrorPx: Number(Math.min(25, Math.hypot(duPx, dvPx)).toFixed(2)),
-      };
-    });
-
-    const meanPx =
-      updatedMarks.reduce((s, m) => s + m.reprojectionErrorPx, 0) / Math.max(1, updatedMarks.length);
-    const gsdM = terrain.gsdCmPx / 100;
-
-    // Update approximate 3D scene location (preserves exact surveyed CRS coordinates & elevation)
-    onUpdateGcp(gcp.id, {
-      localX: estimated.localX,
-      localY: estimated.localY,
-      localZ: estimated.localZ,
-      marks: updatedMarks,
-      errorXm: Number((meanPx * gsdM * 0.72).toFixed(4)),
-      errorYm: Number((meanPx * gsdM * 0.68).toFixed(4)),
-      errorZm: Number((meanPx * gsdM * 1.15).toFixed(4)),
-    });
+    // Update ONLY computedLocalX/Y/Z & residuals — NEVER overwrite true survey localX/localY/localZ
+    onUpdateGcp(gcp.id, patch);
 
     setRecenterVersion((v) => v + 1);
     setAutoCenterNotice(
-      `Auto-centered images on updated ${gcp.label} location triangulated from ${gcp.marks.length} marks.`
+      `Auto-centered images on triangulated ${gcp.label} target (${gcp.marks.length} marks). True survey coordinates preserved.`
     );
     window.setTimeout(() => setAutoCenterNotice(null), 3500);
-  }, [images, terrain.gsdCmPx, onUpdateGcp]);
+  }, [buildMarkPatch, onUpdateGcp]);
 
   return (
     <div className="flex flex-col lg:flex-row w-full h-full bg-[#0d1117] overflow-hidden">
@@ -1617,12 +1675,32 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
                     Z {proj.elevation.toFixed(2)} {proj.unitLabel}
                   </div>
                 </div>
-                <div className="mt-1 flex items-center gap-3 font-mono text-[10px] text-slate-400 tabular-nums">
-                  <span>dX {(g.errorXm * errScale).toFixed(3)}</span>
-                  <span>dY {(g.errorYm * errScale).toFixed(3)}</span>
-                  <span>
-                    dZ {(g.errorZm * errScale).toFixed(3)} {errUnit}
-                  </span>
+                <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
+                  <div className="flex items-center gap-2.5 text-slate-400">
+                    <span>dX {(g.errorXm * errScale).toFixed(2)}</span>
+                    <span>dY {(g.errorYm * errScale).toFixed(2)}</span>
+                    <span
+                      className={
+                        g.computedLocalX !== undefined && Math.abs(g.errorZm) > 0.25
+                          ? 'text-amber-400 font-semibold'
+                          : 'text-slate-400'
+                      }
+                    >
+                      dZ {g.errorZm >= 0 ? '+' : ''}
+                      {(g.errorZm * errScale).toFixed(2)} {errUnit}
+                    </span>
+                  </div>
+                  {g.computedLocalX !== undefined && (
+                    <span
+                      className={`text-[10px] font-sans ${
+                        Math.hypot(g.errorXm, g.errorYm, g.errorZm) > 0.25
+                          ? 'text-rose-400'
+                          : 'text-teal-400'
+                      }`}
+                    >
+                      {Math.hypot(g.errorXm, g.errorYm, g.errorZm) > 0.25 ? 'Unoriented' : 'Aligned'}
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -1633,14 +1711,25 @@ export const GCPManagerView: React.FC<GCPManagerViewProps> = ({
         <div className="p-3.5 border-t border-white/8 bg-[#11161f] flex items-center justify-between gap-3">
           <button
             onClick={() => {
-              onReoptimizeBundle();
-              setReoptMessage('Bundle adjustment converged with updated GCP marks.');
-              window.setTimeout(() => setReoptMessage(null), 3500);
+              const summary = onReoptimizeBundle();
+              setRecenterVersion((v) => v + 1);
+              setReoptMessage(
+                typeof summary === 'string' && summary.length > 0
+                  ? summary
+                  : 'Reoptimized sparse point cloud and cameras to true survey GCPs.'
+              );
+              window.setTimeout(() => setReoptMessage(null), 6000);
             }}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-teal-600 hover:bg-teal-500 text-xs font-semibold text-white transition-colors"
+            disabled={rmsStats.markedGcpCount === 0}
+            title={
+              rmsStats.markedGcpCount === 0
+                ? 'Mark at least 1 GCP in 2+ images before running Reoptimize'
+                : `Orient sparse point cloud & cameras to ${rmsStats.markedGcpCount} marked GCP(s)`
+            }
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-teal-600 hover:bg-teal-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold text-white transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
-            Re-Optimize Bundle Adjustment
+            Reoptimize ({rmsStats.markedGcpCount} GCP{rmsStats.markedGcpCount === 1 ? '' : 's'})
           </button>
         </div>
         {reoptMessage && (

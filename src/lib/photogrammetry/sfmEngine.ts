@@ -30,6 +30,7 @@ import {
   runLevenbergMarquardtBBA,
   so3Exp,
   so3Log,
+  solveSimilarityTransform3D,
   svd3x3,
   triangulateTrack6DoF,
   undistortImageBuffer,
@@ -160,7 +161,8 @@ export function unprojectImageRay(
 export async function decodeDroneImagePixels(
   img: DroneImage,
   maxDim: number,
-  customProvider?: PixelProvider
+  customProvider?: PixelProvider,
+  skipGray = false
 ): Promise<DecodedImageBuffer | null> {
   if (customProvider) {
     return customProvider(img, maxDim);
@@ -187,11 +189,18 @@ export async function decodeDroneImagePixels(
         resolve(null);
         return;
       }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(el, 0, 0, w, h);
       const rgba = ctx.getImageData(0, 0, w, h).data;
-      const gray = new Float32Array(w * h);
-      for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-        gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+      let gray: Float32Array;
+      if (skipGray) {
+        gray = new Float32Array(0);
+      } else {
+        gray = new Float32Array(w * h);
+        for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+          gray[i] = 0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2];
+        }
       }
       resolve({ width: w, height: h, gray, rgba });
     };
@@ -807,21 +816,60 @@ export async function runStep1InitialSfM(
     });
   }
 
-  // Build 3D GCP constraints for BBA (if user already marked 3D GCPs on images)
+  // Sync all input GCPs to exact true survey local coordinates (unclamped X/Z & exact elevationM - baseElevationM)
+  const syncedInputGcps = syncGcpsToTerrainDatum(
+    inputGcps,
+    prevTerrain.originLat,
+    prevTerrain.originLon,
+    prevTerrain.baseElevationM
+  );
+
+  // Build 3D GCP constraints for BBA (if user already marked 3D GCPs on images before Step 1)
   const idxById = new Map<string, number>();
   images.forEach((im, idx) => idxById.set(im.id, idx));
   const gcpConstraints: BAGcpConstraint[] = [];
-  for (const g of inputGcps) {
+  const preAlignSrc: Array<{ x: number; y: number; z: number }> = [];
+  const preAlignDst: Array<{ x: number; y: number; z: number }> = [];
+  for (const g of syncedInputGcps) {
     if (g.type !== '3d_gcp' || g.marks.length < 2) continue;
     const obs: Array<{ imgIdx: number; u: number; v: number }> = [];
+    const triObs: Array<{ pose: CameraPose6DoF; intr: SolvedIntrinsics; u: number; v: number }> = [];
     for (const m of g.marks) {
       const idx = idxById.get(m.imageId);
       if (idx !== undefined && calibratedFlags[idx]) {
         obs.push({ imgIdx: idx, u: m.u, v: m.v });
+        triObs.push({ pose: poses[idx], intr: sharedIntr, u: m.u, v: m.v });
       }
     }
     if (obs.length >= 2) {
       gcpConstraints.push({ x: g.localX, y: g.localY, z: g.localZ, obs });
+      const tri = triangulateTrack6DoF(triObs, 0);
+      if (tri) {
+        preAlignSrc.push({ x: tri.x, y: tri.y, z: tri.z });
+        preAlignDst.push({ x: g.localX, y: g.localY, z: g.localZ });
+      }
+    }
+  }
+
+  // If 3D GCPs were already marked prior to Step 1, pre-align cameras & sparse tracks via 7-DoF Helmert
+  // so large barometer-vs-survey elevation offsets do not put GCPs behind cameras during BBA
+  if (preAlignSrc.length >= 1) {
+    const xf = solveSimilarityTransform3D(preAlignSrc, preAlignDst);
+    const Rt = mat3Transpose(xf.R);
+    for (let i = 0; i < n; i++) {
+      const p = poses[i];
+      const nx = xf.scale * (xf.R[0] * p.cx + xf.R[1] * p.cy + xf.R[2] * p.cz) + xf.tx;
+      const ny = xf.scale * (xf.R[3] * p.cx + xf.R[4] * p.cy + xf.R[5] * p.cz) + xf.ty;
+      const nz = xf.scale * (xf.R[6] * p.cx + xf.R[7] * p.cy + xf.R[8] * p.cz) + xf.tz;
+      p.cx = nx; p.cy = ny; p.cz = nz;
+      p.R = orthonormalizeMat3(mat3Mul(p.R, Rt));
+      gpsPriors[i] = { cx: nx, cy: ny, cz: nz };
+    }
+    for (const tr of tracks) {
+      const nx = xf.scale * (xf.R[0] * tr.x + xf.R[1] * tr.y + xf.R[2] * tr.z) + xf.tx;
+      const ny = xf.scale * (xf.R[3] * tr.x + xf.R[4] * tr.y + xf.R[5] * tr.z) + xf.ty;
+      const nz = xf.scale * (xf.R[6] * tr.x + xf.R[7] * tr.y + xf.R[8] * tr.z) + xf.tz;
+      tr.x = nx; tr.y = ny; tr.z = nz;
     }
   }
 
@@ -1174,17 +1222,23 @@ export async function runStep1InitialSfM(
     validTracks = validTracks.filter((t) => Math.abs(t.y - medY) <= mad * 3.5);
   }
 
-  // Shift vertical datum so median tie-point elevation sits near localY = 0 (updating baseElevationM consistently)
+  // Shift vertical datum so median tie-point elevation sits near localY = 0 (updating baseElevationM AND GCP localY consistently!)
   let baseElevationM = prevTerrain.baseElevationM;
-  if (validTracks.length >= 4 && gcpConstraints.length === 0) {
+  if (validTracks.length >= 4) {
     const ys = validTracks.map((t) => t.y).sort((a, b) => a - b);
     const medY = ys[Math.floor(ys.length / 2)];
     if (Number.isFinite(medY) && Math.abs(medY) > 0.25) {
-      baseElevationM = Number((baseElevationM + medY).toFixed(2));
+      baseElevationM = Number((baseElevationM + medY).toFixed(3));
       for (const tr of validTracks) tr.y -= medY;
       for (const im of images) im.localY -= medY;
     }
   }
+  const datumSyncedGcps = syncGcpsToTerrainDatum(
+    syncedInputGcps,
+    prevTerrain.originLat,
+    prevTerrain.originLon,
+    baseElevationM
+  );
 
   // Build calibrated CameraIntrinsics object reflecting the solved BBA focal length, principal point & R1/R2
   const refImgW = images[0].width || camera.imageWidthPx || 4000;
@@ -1235,8 +1289,8 @@ export async function runStep1InitialSfM(
     optimizedReprojErrorPx: Math.max(0.12, meanReprojErrorPx),
   };
 
-  // Recompute GCP residuals with exact solved 6-DoF cameras & calibrated intrinsics
-  const updatedGcps = recomputeGcpResiduals(inputGcps, images, undefined, nextCamera);
+  // Recompute GCP residuals & live triangulated clicked positions with exact solved 6-DoF cameras & calibrated intrinsics
+  const updatedGcps = recomputeGcpResiduals(datumSyncedGcps, images, undefined, nextCamera, 0);
 
   // Compute true real-world bounding footprint from calibrated cameras + tie points
   let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
@@ -1298,6 +1352,8 @@ export async function runStep1InitialSfM(
     tiePointCount,
     tiePointPositions,
     tiePointColors,
+    tiePointTracks: validTracks,
+    reoptimizedWithGcps: gcpConstraints.length > 0,
     matchedPairsCount: verifiedMatches.length,
     meanReprojErrorPx,
     pointCloudCount: 0,
@@ -1330,13 +1386,44 @@ export async function runStep1InitialSfM(
 }
 
 /**
- * Recomputes true 3D GCP residuals and per-mark pixel reprojection errors using full 6-DoF cameras & calibrated intrinsics.
+ * Recomputes every GCP's exact true surveyed local scene coordinates (localX, localY, localZ)
+ * from its true WGS84 lat/lon + elevationM relative to (originLat, originLon, baseElevationM).
+ * Never clamps horizontal coordinates and never overwrites survey elevation with terrain elevation.
+ */
+export function syncGcpsToTerrainDatum(
+  gcps: GroundControlPoint[],
+  originLat: number,
+  originLon: number,
+  baseElevationM: number
+): GroundControlPoint[] {
+  return gcps.map((gcp) => {
+    const local = wgs84ToLocal(
+      gcp.lat,
+      gcp.lon,
+      gcp.elevationM,
+      originLat,
+      originLon,
+      baseElevationM
+    );
+    return {
+      ...gcp,
+      localX: Number.isFinite(local.localX) ? local.localX : gcp.localX,
+      localY: Number.isFinite(local.localY) ? local.localY : gcp.localY,
+      localZ: Number.isFinite(local.localZ) ? local.localZ : gcp.localZ,
+    };
+  });
+}
+
+/**
+ * Recomputes true 3D triangulated positions from image target clicks (computedLocalX/Y/Z),
+ * exact 3D survey residuals (errorXm=dE, errorYm=dN, errorZm=dZ), and per-mark pixel reprojection errors.
  */
 export function recomputeGcpResiduals(
   gcps: GroundControlPoint[],
   images: DroneImage[],
   fovsInput?: Array<{ tanHalfX: number; tanHalfZ: number }>,
-  camera?: CameraIntrinsics
+  camera?: CameraIntrinsics,
+  sceneGroundFallbackY = 0
 ): GroundControlPoint[] {
   const idxById = new Map<string, number>();
   images.forEach((im, idx) => idxById.set(im.id, idx));
@@ -1366,43 +1453,91 @@ export function recomputeGcpResiduals(
   return gcps.map((gcp) => {
     const validObs: Array<{ pose: CameraPose6DoF; intr: SolvedIntrinsics; u: number; v: number }> = [];
 
+    for (const m of gcp.marks) {
+      const idx = idxById.get(m.imageId);
+      if (idx === undefined) continue;
+      validObs.push({ pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v });
+    }
+
+    // Triangulate clicked rays using scene ground reference (never biased by gcp.localY when barometer datum differs!)
+    const tri =
+      validObs.length >= 2 ? triangulateTrack6DoF(validObs, sceneGroundFallbackY) : null;
+
     const updatedMarks = gcp.marks.map((m) => {
       const idx = idxById.get(m.imageId);
       if (idx === undefined) return m;
       const img = images[idx];
-      validObs.push({ pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v });
-      const pred = projectPoint6DoF(gcp.localX, gcp.localY, gcp.localZ, poses[idx], intrs[idx], true);
+      const predTrue = projectPoint6DoF(gcp.localX, gcp.localY, gcp.localZ, poses[idx], intrs[idx], true);
+      const pred =
+        predTrue && predTrue.zc > 1.5
+          ? predTrue
+          : tri
+            ? projectPoint6DoF(tri.x, tri.y, tri.z, poses[idx], intrs[idx], true)
+            : null;
       if (!pred) return m;
       const errPx = Math.hypot((pred.u - m.u) * img.width, (pred.v - m.v) * img.height);
-      return { ...m, reprojectionErrorPx: Number(errPx.toFixed(2)) };
+      return { ...m, reprojectionErrorPx: Number(Math.min(999, errPx).toFixed(2)) };
     });
 
-    if (validObs.length >= 2) {
-      const tri = triangulateTrack6DoF(validObs, gcp.localY);
-      if (tri) {
-        return {
-          ...gcp,
-          marks: updatedMarks,
-          errorXm: Number((tri.x - gcp.localX).toFixed(4)),
-          errorYm: Number((tri.z - gcp.localZ).toFixed(4)),
-          errorZm: Number((tri.y - gcp.localY).toFixed(4)),
-        };
-      }
+    if (tri) {
+      return {
+        ...gcp,
+        marks: updatedMarks,
+        computedLocalX: Number(tri.x.toFixed(4)),
+        computedLocalY: Number(tri.y.toFixed(4)),
+        computedLocalZ: Number(tri.z.toFixed(4)),
+        errorXm: Number((tri.x - gcp.localX).toFixed(4)),
+        errorYm: Number((-(tri.z - gcp.localZ)).toFixed(4)),
+        errorZm: Number((tri.y - gcp.localY).toFixed(4)),
+      };
     }
 
-    return { ...gcp, marks: updatedMarks };
+    return {
+      ...gcp,
+      marks: updatedMarks,
+      computedLocalX: undefined,
+      computedLocalY: undefined,
+      computedLocalZ: undefined,
+    };
   });
 }
 
+export interface ReoptimizeBundleResult {
+  images: DroneImage[];
+  terrain: TerrainDataset;
+  gcps: GroundControlPoint[];
+  camera: CameraIntrinsics;
+  alignedGcpCount: number;
+  rmsBeforeM: number;
+  rmsAfterM: number;
+  verticalShiftM: number;
+}
+
 /**
- * Re-optimizes camera poses & shifts terrain/point cloud to fit marked 3D GCPs.
+ * Pix4Dmapper-style Reoptimize:
+ * 1. Syncs every GCP to its true surveyed 3D local coordinates (including exact elevationM).
+ * 2. Triangulates every marked GCP from image target clicks in the current Step 1 orientation.
+ * 3. Solves exact 7-DoF Helmert / Umeyama similarity alignment (scale, SO(3) rotation, translation)
+ *    transforming calibrated cameras, Step 1 sparse tie points, and any Step 2 cloud onto the true GCPs.
+ * 4. Runs full Levenberg-Marquardt 6-DoF + intrinsics Bundle Adjustment with strong 3D GCP constraints
+ *    over the Step 1 sparse tie-point track graph to eliminate residual dome/tilt errors.
+ * 5. Updates terrain.baseElevationM consistently so real-world elevations (baseElevationM + localY)
+ *    match the true survey GCP elevations while keeping the 3D scene centered near Y = 0.
  */
 export function reoptimizeBundleWithGcps(
   images: DroneImage[],
   terrain: TerrainDataset,
   gcps: GroundControlPoint[],
   camera: CameraIntrinsics
-): { images: DroneImage[]; terrain: TerrainDataset; gcps: GroundControlPoint[] } {
+): ReoptimizeBundleResult {
+  const syncedGcps = syncGcpsToTerrainDatum(
+    gcps,
+    terrain.originLat,
+    terrain.originLon,
+    terrain.baseElevationM
+  );
+
+  const n = images.length;
   const idxById = new Map<string, number>();
   images.forEach((im, idx) => idxById.set(im.id, idx));
 
@@ -1412,72 +1547,358 @@ export function reoptimizeBundleWithGcps(
     cz: im.localZ,
     R: buildWorldToCamMatrix(im.omegaDeg || 0, im.phiDeg || 0, im.kappaDeg || 0),
   }));
+  const sharedIntr: SolvedIntrinsics =
+    n > 0
+      ? buildIntrinsicsFromCamera(images[0], camera)
+      : { fx: 0.72, fy: 0.96, cx: 0.5, cy: 0.5, k1: 0, k2: 0, aspect: 0.75 };
   const intrs: SolvedIntrinsics[] = images.map((im) => buildIntrinsicsFromCamera(im, camera));
+  const calibratedFlags = images.map((im) => im.calibrated);
 
-  let sumDx = 0, sumDy = 0, sumDz = 0, count = 0;
-  for (const gcp of gcps) {
-    if (gcp.type === 'checkpoint' || gcp.marks.length < 2) continue;
-    const obs = gcp.marks
-      .map((m) => {
-        const idx = idxById.get(m.imageId);
-        if (idx === undefined) return null;
-        return { pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null);
-    if (obs.length < 2) continue;
-    const tri = triangulateTrack6DoF(obs, gcp.localY);
-    if (!tri) continue;
-    sumDx += gcp.localX - tri.x;
-    sumDy += gcp.localY - tri.y;
-    sumDz += gcp.localZ - tri.z;
-    count++;
+  let sceneGroundY = 0;
+  if (terrain.tiePointCount >= 4) {
+    const sampleStep = Math.max(1, Math.floor(terrain.tiePointCount / 400));
+    const ys: number[] = [];
+    for (let i = 0; i < terrain.tiePointCount; i += sampleStep) {
+      ys.push(terrain.tiePointPositions[i * 3 + 1]);
+    }
+    ys.sort((a, b) => a - b);
+    sceneGroundY = ys[Math.floor(ys.length / 2)] ?? 0;
   }
 
-  let nextImages = images.map((im) => ({ ...im }));
-  let nextTerrain = terrain;
+  const src3d: Array<{ x: number; y: number; z: number }> = [];
+  const dst3d: Array<{ x: number; y: number; z: number }> = [];
+  const gcpConstraints: BAGcpConstraint[] = [];
+  let sumSqBefore = 0;
+  let alignedGcpCount = 0;
+  let aligned3dCount = 0;
 
-  if (count > 0) {
-    const dx = sumDx / count;
-    const dy = sumDy / count;
-    const dz = sumDz / count;
-
-    nextImages = nextImages.map((im) => ({
-      ...im,
-      localX: im.localX + dx,
-      localY: im.localY + dy,
-      localZ: im.localZ + dz,
-    }));
-
-    const nextTiePos = new Float32Array(terrain.tiePointPositions);
-    for (let i = 0; i < terrain.tiePointCount; i++) {
-      nextTiePos[i * 3] += dx;
-      nextTiePos[i * 3 + 1] += dy;
-      nextTiePos[i * 3 + 2] += dz;
-    }
-    const nextPtPos = new Float32Array(terrain.pointPositions);
-    for (let i = 0; i < terrain.pointCloudCount; i++) {
-      nextPtPos[i * 3] += dx;
-      nextPtPos[i * 3 + 1] += dy;
-      nextPtPos[i * 3 + 2] += dz;
-    }
-    const nextElevs = new Float32Array(terrain.elevations);
-    for (let i = 0; i < nextElevs.length; i++) {
-      if (!terrain.coverageMask || terrain.coverageMask[i]) {
-        nextElevs[i] += dy;
+  for (const gcp of syncedGcps) {
+    if (gcp.type === 'checkpoint' || gcp.marks.length < 2) continue;
+    const obs: Array<{ pose: CameraPose6DoF; intr: SolvedIntrinsics; u: number; v: number }> = [];
+    const baObs: Array<{ imgIdx: number; u: number; v: number }> = [];
+    for (const m of gcp.marks) {
+      const idx = idxById.get(m.imageId);
+      if (idx === undefined) continue;
+      obs.push({ pose: poses[idx], intr: intrs[idx], u: m.u, v: m.v });
+      if (calibratedFlags[idx]) {
+        baObs.push({ imgIdx: idx, u: m.u, v: m.v });
       }
     }
-    nextTerrain = {
-      ...terrain,
-      tiePointPositions: nextTiePos,
-      pointPositions: nextPtPos,
-      elevations: nextElevs,
-      minElevM: terrain.minElevM + dy,
-      maxElevM: terrain.maxElevM + dy,
+    if (obs.length < 2) continue;
+    const tri = triangulateTrack6DoF(obs, sceneGroundY);
+    if (!tri) continue;
+
+    alignedGcpCount++;
+    if (gcp.type === '3d_gcp') {
+      aligned3dCount++;
+      src3d.push({ x: tri.x, y: tri.y, z: tri.z });
+      dst3d.push({ x: gcp.localX, y: gcp.localY, z: gcp.localZ });
+      const dx = tri.x - gcp.localX;
+      const dy = tri.y - gcp.localY;
+      const dz = tri.z - gcp.localZ;
+      sumSqBefore += dx * dx + dy * dy + dz * dz;
+      if (baObs.length >= 2) {
+        gcpConstraints.push({ x: gcp.localX, y: gcp.localY, z: gcp.localZ, obs: baObs });
+      }
+    } else {
+      src3d.push({ x: tri.x, y: tri.y, z: tri.z });
+      dst3d.push({ x: gcp.localX, y: tri.y, z: gcp.localZ });
+      const dx = tri.x - gcp.localX;
+      const dz = tri.z - gcp.localZ;
+      sumSqBefore += dx * dx + dz * dz;
+    }
+  }
+
+  const rmsBeforeM = alignedGcpCount > 0 ? Math.sqrt(sumSqBefore / alignedGcpCount) : 0;
+
+  if (alignedGcpCount === 0) {
+    const nextGcps = recomputeGcpResiduals(syncedGcps, images, undefined, camera, sceneGroundY);
+    return {
+      images,
+      terrain,
+      gcps: nextGcps,
+      camera,
+      alignedGcpCount: 0,
+      rmsBeforeM: 0,
+      rmsAfterM: 0,
+      verticalShiftM: 0,
     };
   }
 
-  const nextGcps = recomputeGcpResiduals(gcps, nextImages, undefined, camera);
-  return { images: nextImages, terrain: nextTerrain, gcps: nextGcps };
+  // Exact 7-DoF Helmert / Umeyama similarity transform mapping clicked GCPs -> true survey GCPs
+  const xf = solveSimilarityTransform3D(src3d, dst3d);
+  const { scale, R, tx, ty, tz } = xf;
+  const Rt = mat3Transpose(R);
+
+  const transformPt = (x: number, y: number, z: number): [number, number, number] => [
+    scale * (R[0] * x + R[1] * y + R[2] * z) + tx,
+    scale * (R[3] * x + R[4] * y + R[5] * z) + ty,
+    scale * (R[6] * x + R[7] * y + R[8] * z) + tz,
+  ];
+
+  const alignedGpsPriors: Array<{ cx: number; cy: number; cz: number }> = [];
+  for (let i = 0; i < n; i++) {
+    const p = poses[i];
+    const [nx, ny, nz] = transformPt(p.cx, p.cy, p.cz);
+    p.cx = nx;
+    p.cy = ny;
+    p.cz = nz;
+    p.R = orthonormalizeMat3(mat3Mul(p.R, Rt));
+    alignedGpsPriors.push({ cx: nx, cy: ny, cz: nz });
+  }
+
+  const workingTracks: BATrack[] | undefined = terrain.tiePointTracks
+    ? terrain.tiePointTracks.map((tr) => {
+        const [nx, ny, nz] = transformPt(tr.x, tr.y, tr.z);
+        return {
+          ...tr,
+          x: nx,
+          y: ny,
+          z: nz,
+          obs: tr.obs.map((o) => ({ ...o })),
+        };
+      })
+    : undefined;
+
+  // Full 6-DoF + Intrinsics Levenberg-Marquardt Bundle Adjustment anchored strongly to marked 3D GCPs
+  let meanReprojErrorPx = terrain.meanReprojErrorPx ?? 0.45;
+  let nextCamera = camera;
+  if (workingTracks && workingTracks.length >= 8 && gcpConstraints.length >= 1) {
+    const baRes = runLevenbergMarquardtBBA({
+      poses,
+      gpsPriors: alignedGpsPriors,
+      calibrated: calibratedFlags,
+      intr: sharedIntr,
+      tracks: workingTracks,
+      gcpConstraints,
+      hasRealGpsLayout: true,
+      optimizeIntrinsics: aligned3dCount >= 3 && n >= 4 && workingTracks.length >= 40,
+      iterations: 14,
+      huberDeltaPx: 2.0,
+      gpsWeightScale: aligned3dCount >= 3 ? 0.03 : 0.12,
+      intrinsicsPriorScale: 2.5,
+      gcpWeight: 220.0,
+    });
+    if (Number.isFinite(baRes.meanReprojPx)) {
+      meanReprojErrorPx = Number(baRes.meanReprojPx.toFixed(2));
+    }
+
+    const refImgW = images[0]?.width || camera.imageWidthPx || 4000;
+    const refImgH = images[0]?.height || camera.imageHeightPx || 3000;
+    const solvedFocalPx = sharedIntr.fx * refImgW;
+    const solvedFocalMm =
+      camera.sensorWidthMm > 2
+        ? Number(((solvedFocalPx / refImgW) * camera.sensorWidthMm).toFixed(3))
+        : camera.focalLengthMm;
+    nextCamera = {
+      ...camera,
+      imageWidthPx: refImgW,
+      imageHeightPx: refImgH,
+      focalLengthMm: solvedFocalMm,
+      focalLengthPx: Number(solvedFocalPx.toFixed(1)),
+      cxPx: Number((sharedIntr.cx * refImgW).toFixed(1)),
+      cyPx: Number((sharedIntr.cy * refImgH).toFixed(1)),
+      r1: Number(sharedIntr.k1.toFixed(5)),
+      r2: Number(sharedIntr.k2.toFixed(5)),
+      calibrated: true,
+      optimizedReprojErrorPx: Math.max(0.12, meanReprojErrorPx),
+    };
+  }
+
+  const nextTiePos = new Float32Array(terrain.tiePointCount * 3);
+  if (workingTracks && workingTracks.length === terrain.tiePointCount) {
+    for (let i = 0; i < terrain.tiePointCount; i++) {
+      nextTiePos[i * 3] = workingTracks[i].x;
+      nextTiePos[i * 3 + 1] = workingTracks[i].y;
+      nextTiePos[i * 3 + 2] = workingTracks[i].z;
+    }
+  } else {
+    for (let i = 0; i < terrain.tiePointCount; i++) {
+      const [nx, ny, nz] = transformPt(
+        terrain.tiePointPositions[i * 3],
+        terrain.tiePointPositions[i * 3 + 1],
+        terrain.tiePointPositions[i * 3 + 2]
+      );
+      nextTiePos[i * 3] = nx;
+      nextTiePos[i * 3 + 1] = ny;
+      nextTiePos[i * 3 + 2] = nz;
+    }
+  }
+
+  const nextPtPos = new Float32Array(terrain.pointPositions.length);
+  for (let i = 0; i < terrain.pointCloudCount; i++) {
+    const [nx, ny, nz] = transformPt(
+      terrain.pointPositions[i * 3],
+      terrain.pointPositions[i * 3 + 1],
+      terrain.pointPositions[i * 3 + 2]
+    );
+    nextPtPos[i * 3] = nx;
+    nextPtPos[i * 3 + 1] = ny;
+    nextPtPos[i * 3 + 2] = nz;
+  }
+
+  const nextElevs = new Float32Array(terrain.elevations);
+  const { widthM: oldW, depthM: oldD, gridCols, gridRows } = terrain;
+  for (let r = 0; r < gridRows; r++) {
+    const wz = -oldD / 2 + (r / Math.max(1, gridRows - 1)) * oldD;
+    for (let c = 0; c < gridCols; c++) {
+      const idx = r * gridCols + c;
+      if (terrain.coverageMask && !terrain.coverageMask[idx]) continue;
+      const wx = -oldW / 2 + (c / Math.max(1, gridCols - 1)) * oldW;
+      const [, ny] = transformPt(wx, nextElevs[idx], wz);
+      nextElevs[idx] = ny;
+    }
+  }
+
+  // Re-zero terrain.baseElevationM onto the newly oriented GCP/tie-point elevation datum
+  const elevSamples: number[] = [];
+  if (terrain.tiePointCount >= 4) {
+    const step = Math.max(1, Math.floor(terrain.tiePointCount / 500));
+    for (let i = 0; i < terrain.tiePointCount; i += step) {
+      elevSamples.push(nextTiePos[i * 3 + 1]);
+    }
+  } else {
+    for (const d of dst3d) elevSamples.push(d.y);
+  }
+  elevSamples.sort((a, b) => a - b);
+  const datumShiftY = elevSamples.length > 0 ? elevSamples[Math.floor(elevSamples.length / 2)] : 0;
+
+  let nextBaseElevationM = terrain.baseElevationM;
+  if (Number.isFinite(datumShiftY) && Math.abs(datumShiftY) > 0.25) {
+    nextBaseElevationM = Number((terrain.baseElevationM + datumShiftY).toFixed(3));
+    for (let i = 0; i < n; i++) poses[i].cy -= datumShiftY;
+    for (let i = 0; i < terrain.tiePointCount; i++) nextTiePos[i * 3 + 1] -= datumShiftY;
+    if (workingTracks) {
+      for (const tr of workingTracks) tr.y -= datumShiftY;
+    }
+    for (let i = 0; i < terrain.pointCloudCount; i++) nextPtPos[i * 3 + 1] -= datumShiftY;
+    for (let i = 0; i < nextElevs.length; i++) {
+      if (!terrain.coverageMask || terrain.coverageMask[i]) {
+        nextElevs[i] -= datumShiftY;
+      }
+    }
+  }
+
+  const verticalShiftM = Number((nextBaseElevationM - terrain.baseElevationM).toFixed(3));
+
+  const nextImages: DroneImage[] = images.map((im, i) => {
+    const p = poses[i];
+    const angles = decomposeWorldToCamMatrix(p.R);
+    return {
+      ...im,
+      localX: p.cx,
+      localY: p.cy,
+      localZ: p.cz,
+      altitudeM: Number((nextBaseElevationM + p.cy).toFixed(2)),
+      omegaDeg: angles.omegaDeg,
+      phiDeg: angles.phiDeg,
+      kappaDeg: angles.kappaDeg,
+    };
+  });
+
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let meanAgl = 0;
+  let meanImgW = 0;
+  const tanHalfX = 1 / (2 * sharedIntr.fx);
+  const tanHalfZ = 1 / (2 * sharedIntr.fy);
+
+  for (let i = 0; i < n; i++) {
+    const im = nextImages[i];
+    const agl = Math.max(10, im.localY);
+    const halfSpan = agl * Math.max(tanHalfX, tanHalfZ) * 1.15;
+    minX = Math.min(minX, im.localX - halfSpan);
+    maxX = Math.max(maxX, im.localX + halfSpan);
+    minZ = Math.min(minZ, im.localZ - halfSpan);
+    maxZ = Math.max(maxZ, im.localZ + halfSpan);
+    meanAgl += agl;
+    meanImgW += im.width || 4000;
+  }
+  for (let i = 0; i < terrain.tiePointCount; i++) {
+    const x = nextTiePos[i * 3];
+    const y = nextTiePos[i * 3 + 1];
+    const z = nextTiePos[i * 3 + 2];
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (x - 4 < minX) minX = x - 4;
+    if (x + 4 > maxX) maxX = x + 4;
+    if (z - 4 < minZ) minZ = z - 4;
+    if (z + 4 > maxZ) maxZ = z + 4;
+  }
+  if (terrain.pointCloudCount > 0) {
+    const step = Math.max(1, Math.floor(terrain.pointCloudCount / 20000));
+    for (let i = 0; i < terrain.pointCloudCount; i += step) {
+      const y = nextPtPos[i * 3 + 1];
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+
+  meanAgl /= Math.max(1, n);
+  meanImgW /= Math.max(1, n);
+
+  const nextWidthM =
+    terrain.pointCloudCount > 0
+      ? terrain.widthM
+      : Math.max(24, Math.ceil(Math.max(Math.abs(minX), Math.abs(maxX)) * 2));
+  const nextDepthM =
+    terrain.pointCloudCount > 0
+      ? terrain.depthM
+      : Math.max(24, Math.ceil(Math.max(Math.abs(minZ), Math.abs(maxZ)) * 2));
+  const nextGsdCmPx = Number(Math.max(0.2, (meanAgl * 2 * tanHalfX * 100) / meanImgW).toFixed(2));
+
+  const nextTerrain: TerrainDataset = {
+    ...terrain,
+    baseElevationM: nextBaseElevationM,
+    widthM: nextWidthM,
+    depthM: nextDepthM,
+    tiePointPositions: nextTiePos,
+    tiePointTracks: workingTracks,
+    pointPositions: nextPtPos,
+    elevations: nextElevs,
+    minElevM: Number.isFinite(minY) ? minY : 0,
+    maxElevM: Number.isFinite(maxY) ? maxY : 0,
+    gsdCmPx: nextGsdCmPx,
+    meanReprojErrorPx,
+    reoptimizedWithGcps: true,
+    processedAt: new Date().toISOString(),
+  };
+
+  const finalSyncedGcps = syncGcpsToTerrainDatum(
+    syncedGcps,
+    nextTerrain.originLat,
+    nextTerrain.originLon,
+    nextBaseElevationM
+  );
+  const nextGcps = recomputeGcpResiduals(finalSyncedGcps, nextImages, undefined, nextCamera, 0);
+
+  let sumSqAfter = 0;
+  let afterCnt = 0;
+  for (const g of nextGcps) {
+    if (g.type === 'checkpoint' || g.computedLocalX === undefined) continue;
+    afterCnt++;
+    if (g.type === '3d_gcp') {
+      sumSqAfter += g.errorXm * g.errorXm + g.errorYm * g.errorYm + g.errorZm * g.errorZm;
+    } else {
+      sumSqAfter += g.errorXm * g.errorXm + g.errorYm * g.errorYm;
+    }
+  }
+  const rmsAfterM = afterCnt > 0 ? Math.sqrt(sumSqAfter / afterCnt) : 0;
+
+  return {
+    images: nextImages,
+    terrain: nextTerrain,
+    gcps: nextGcps,
+    camera: nextCamera,
+    alignedGcpCount,
+    rmsBeforeM,
+    rmsAfterM,
+    verticalShiftM,
+  };
 }
 
 // ============================================================================
@@ -1771,38 +2192,38 @@ export async function runStep2DenseMVS(
   const filterProfile =
     opts.noiseFiltering === 'strict'
       ? {
-          minStdDev: 9.5,
-          znccThresh: 0.72,
-          rgbDiffThresh: 26,
-          peakUniqMargin: 0.06,
-          depthMapMinNbrs: 5,
-          geoTolFactor: 0.013,
-          geoTolMin: 0.4,
-          sorMadMult: 1.6,
-          sorMinM: 0.35,
+          minStdDev: 4.5,
+          znccThresh: 0.66,
+          rgbDiffThresh: 32,
+          peakUniqMargin: 0.045,
+          depthMapMinNbrs: 3,
+          geoTolFactor: 0.015,
+          geoTolMin: 0.45,
+          sorMadMult: 1.8,
+          sorMinM: 0.4,
         }
       : opts.noiseFiltering === 'mild'
         ? {
-            minStdDev: 5.5,
-            znccThresh: 0.56,
-            rgbDiffThresh: 46,
-            peakUniqMargin: 0.025,
-            depthMapMinNbrs: 3,
-            geoTolFactor: 0.024,
-            geoTolMin: 0.75,
-            sorMadMult: 2.5,
-            sorMinM: 0.7,
+            minStdDev: 1.8,
+            znccThresh: 0.48,
+            rgbDiffThresh: 56,
+            peakUniqMargin: 0.015,
+            depthMapMinNbrs: 2,
+            geoTolFactor: 0.028,
+            geoTolMin: 0.85,
+            sorMadMult: 2.8,
+            sorMinM: 0.8,
           }
         : {
-            minStdDev: 7.5,
-            znccThresh: 0.64,
-            rgbDiffThresh: 34,
-            peakUniqMargin: 0.04,
-            depthMapMinNbrs: 4,
-            geoTolFactor: 0.017,
-            geoTolMin: 0.5,
-            sorMadMult: 1.9,
-            sorMinM: 0.45,
+            minStdDev: 2.8,
+            znccThresh: 0.56,
+            rgbDiffThresh: 44,
+            peakUniqMargin: 0.025,
+            depthMapMinNbrs: 2,
+            geoTolFactor: 0.02,
+            geoTolMin: 0.55,
+            sorMadMult: 2.2,
+            sorMinM: 0.5,
           };
 
   // Scale working image resolution according to Pix4Dmapper Image Scale (1, 1/2, 1/4, 1/8)
@@ -1819,19 +2240,19 @@ export async function runStep2DenseMVS(
       ? Math.round(scaleMaxDim * 1.15)
       : scaleMaxDim;
 
-  // Base PatchMatch depth-map stride & Stage 2C sub-pixel densification stride per Point Density setting
+  // True PatchMatch depth-map stride (tighter for real micro-relief) & Stage 2C densification stride
   const baseStride =
     opts.pointDensity === 'high'
-      ? 4
+      ? 2
       : opts.pointDensity === 'low'
-        ? 8
-        : 6;
+        ? 5
+        : 3;
   const denseStride =
     opts.pointDensity === 'high'
       ? 1
       : opts.pointDensity === 'low'
-        ? 3
-        : 2;
+        ? 2
+        : 1;
 
   const halfW = opts.matchingWindow === 9 ? 4 : 3;
   const winSize = halfW * 2 + 1;
@@ -1998,9 +2419,9 @@ export async function runStep2DenseMVS(
     const w = bufI.width;
     const h = bufI.height;
     const margin = Math.max(10, halfW + 4);
-    // Keep per-view PatchMatch base grid responsive while scaling cleanly with imageScale & pointDensity
+    // Allow high-detail true PatchMatch depth maps (3x–4x finer real 3D relief!)
     const maxBaseNodes =
-      opts.pointDensity === 'high' ? 36000 : opts.pointDensity === 'low' ? 9500 : 18500;
+      opts.pointDensity === 'high' ? 150000 : opts.pointDensity === 'low' ? 28000 : 75000;
     const usablePixels = Math.max(1, (w - 2 * margin) * (h - 2 * margin));
     const stride = Math.max(
       baseStride,
@@ -2026,23 +2447,24 @@ export async function runStep2DenseMVS(
       continue;
     }
 
-    // Optional Stage 2A-1: Coarse 2x Multiscale Pyramid Sweep + 3x3 Median
+    // Optional Stage 2A-1: Fast 2x-decimated Coarse Multiscale Pyramid Sweep + Upsampled 3x3 Median
     const coarseBufI = coarseBuffers[i];
     let coarseDepthY: Float32Array | null = null;
 
     if (opts.multiscale && coarseBufI) {
       const cw = coarseBufI.width;
       const ch = coarseBufI.height;
+      const cGridStep = mapW > 140 ? 2 : 1;
       const cRaw = new Float32Array(mapW * mapH).fill(NaN);
-      const cSteps = 15;
+      const cSteps = 13;
       const cHalf = 2;
 
-      for (let gy = 0; gy < mapH; gy++) {
+      for (let gy = 0; gy < mapH; gy += cGridStep) {
         const py = margin + gy * stride;
         const cy = Math.round((py / (h - 1)) * (ch - 1));
         if (cy < cHalf + 1 || cy >= ch - cHalf - 1) continue;
 
-        for (let gx = 0; gx < mapW; gx++) {
+        for (let gx = 0; gx < mapW; gx += cGridStep) {
           const px = margin + gx * stride;
           const cx = Math.round((px / (w - 1)) * (cw - 1));
           if (cx < cHalf + 1 || cx >= cw - cHalf - 1) continue;
@@ -2145,23 +2567,24 @@ export async function runStep2DenseMVS(
         }
       }
 
-      // 3x3 median filter on coarse depth map
+      // Median filter & fill coarse depth map across cGridStep cells
       coarseDepthY = new Float32Array(mapW * mapH).fill(NaN);
       const medArr: number[] = [];
+      const rad = cGridStep;
       for (let gy = 0; gy < mapH; gy++) {
         for (let gx = 0; gx < mapW; gx++) {
           medArr.length = 0;
-          for (let dy = -1; dy <= 1; dy++) {
+          for (let dy = -rad; dy <= rad; dy++) {
             const ny = gy + dy;
             if (ny < 0 || ny >= mapH) continue;
-            for (let dx = -1; dx <= 1; dx++) {
+            for (let dx = -rad; dx <= rad; dx++) {
               const nx = gx + dx;
               if (nx < 0 || nx >= mapW) continue;
               const v = cRaw[ny * mapW + nx];
               if (!Number.isNaN(v)) medArr.push(v);
             }
           }
-          if (medArr.length >= 3) {
+          if (medArr.length >= 2) {
             medArr.sort((a, b) => a - b);
             coarseDepthY[gy * mapW + gx] = medArr[Math.floor(medArr.length / 2)];
           }
@@ -2173,7 +2596,11 @@ export async function runStep2DenseMVS(
     const rOff = Math.max(1, halfW - 1);
     const reqNbrAgree = Math.max(1, effectiveMinMatches - 1);
 
-    const extractFineRef = (px: number, py: number): { meanR: number; normR: number } | null => {
+    const extractFineRef = (
+      px: number,
+      py: number,
+      stdDevFloor = filterProfile.minStdDev
+    ): { meanR: number; normR: number } | null => {
       if (bufI.rgba[(py * w + px) * 4 + 3] < 200) return null;
       let sumR = 0;
       let pIdx = 0;
@@ -2191,7 +2618,7 @@ export async function runStep2DenseMVS(
         const d = refPatchFine[k] - meanR;
         varR += d * d;
       }
-      if (Math.sqrt(varR / patchLen) < filterProfile.minStdDev) return null;
+      if (Math.sqrt(varR / patchLen) < stdDevFloor) return null;
 
       const o0 = (py * w + px) * 4;
       const o1 = (py * w + (px - rOff)) * 4;
@@ -2287,14 +2714,14 @@ export async function runStep2DenseMVS(
 
         if (!Number.isNaN(coarseY)) {
           centerY = coarseY;
-          halfSpan = fineHalfRange;
-          numSteps = 11;
+          halfSpan = Math.max(fineHalfRange, 4.5);
+          numSteps = 9;
         } else {
           const baseHit = intersectUndistortedRayWithPlane(px, py, w, h, poseI, intrI, 0);
           if (!baseHit) continue;
           centerY = evalRobustPriorY(baseHit.wx, baseHit.wz);
           halfSpan = searchHalfRange;
-          numSteps = 19;
+          numSteps = 15;
         }
 
         const minY = Math.max(centerY - halfSpan, poseI.cy - aglI * 1.9);
@@ -2359,10 +2786,14 @@ export async function runStep2DenseMVS(
       }
     }
 
-    // Stage 2A-3: PatchMatch Checkerboard Spatial Propagation & Local Perturbation
-    const propCandidates = new Float32Array(6);
-    for (let pmPass = 0; pmPass < 2; pmPass++) {
+    // Stage 2A-3: 3-Pass PatchMatch Checkerboard Spatial Propagation, Low-Texture Void Fill & Sub-Decimeter Perturbation
+    const propCandidates = new Float32Array(8);
+    const propStdFloor = Math.max(1.2, filterProfile.minStdDev * 0.5);
+    const localTol = Math.max(1.0, aglI * 0.035);
+
+    for (let pmPass = 0; pmPass < 3; pmPass++) {
       const parity = pmPass & 1;
+      const pert = pmPass === 2 ? 0.14 : 0.32;
       for (let gy = 1; gy < mapH - 1; gy++) {
         const py = margin + gy * stride;
         for (let gx = 1 + ((gy + parity) & 1); gx < mapW - 1; gx += 2) {
@@ -2376,24 +2807,51 @@ export async function runStep2DenseMVS(
           if (!Number.isNaN(nDn)) propCandidates[cCount++] = nDn;
           if (!Number.isNaN(nLt)) propCandidates[cCount++] = nLt;
           if (!Number.isNaN(nRt)) propCandidates[cCount++] = nRt;
+          // Linear slanted-plane hypothesis along X and Y (crucial for crisp slopes & roofs!)
+          if (!Number.isNaN(nUp) && !Number.isNaN(nDn) && Math.abs(nUp - nDn) <= localTol * 2) {
+            propCandidates[cCount++] = (nUp + nDn) * 0.5;
+          }
+          if (!Number.isNaN(nLt) && !Number.isNaN(nRt) && Math.abs(nLt - nRt) <= localTol * 2) {
+            propCandidates[cCount++] = (nLt + nRt) * 0.5;
+          }
           const curY = rawDepthY[idx];
           if (!Number.isNaN(curY)) {
-            propCandidates[cCount++] = curY - 0.3;
-            propCandidates[cCount++] = curY + 0.3;
+            propCandidates[cCount++] = curY - pert;
+            propCandidates[cCount++] = curY + pert;
           }
           if (cCount === 0) continue;
 
           const px = margin + gx * stride;
-          const refStats = extractFineRef(px, py);
-          if (!refStats) continue;
+          // Allow low-texture propagation across asphalt/roofs/fields when surrounded by valid depth neighbors
+          const refStats = extractFineRef(px, py, Number.isNaN(curY) ? propStdFloor : filterProfile.minStdDev * 0.75);
+          if (!refStats) {
+            // Very uniform surface (e.g. bright concrete/asphalt): propagate only if >= 3 of 4 cardinal neighbors tightly agree
+            if (Number.isNaN(curY) && cCount >= 3) {
+              let minN = Infinity;
+              let maxN = -Infinity;
+              let sumN = 0;
+              const nCard = Math.min(4, cCount);
+              for (let c = 0; c < nCard; c++) {
+                const v = propCandidates[c];
+                if (v < minN) minN = v;
+                if (v > maxN) maxN = v;
+                sumN += v;
+              }
+              if (maxN - minN <= localTol * 0.5) {
+                rawDepthY[idx] = sumN / nCard;
+                rawScore[idx] = filterProfile.znccThresh;
+              }
+            }
+            continue;
+          }
 
           let bestY = curY;
-          let bestS = Number.isNaN(curY) ? filterProfile.znccThresh + 0.03 : rawScore[idx];
+          let bestS = Number.isNaN(curY) ? filterProfile.znccThresh - 0.03 : rawScore[idx];
           for (let c = 0; c < cCount; c++) {
             const yCand = propCandidates[c];
-            if (!Number.isNaN(curY) && Math.abs(yCand - curY) < 0.08) continue;
+            if (!Number.isNaN(curY) && Math.abs(yCand - curY) < 0.05) continue;
             const ev = evalDepthCandidate(px, py, refStats.meanR, refStats.normR, yCand);
-            if (ev.passingCnt >= reqNbrAgree && ev.score > bestS + 0.008) {
+            if (ev.passingCnt >= reqNbrAgree && ev.score > bestS + 0.006) {
               bestS = ev.score;
               bestY = yCand;
             }
@@ -2406,9 +2864,8 @@ export async function runStep2DenseMVS(
       }
     }
 
-    // Stage 2B: Per-view 2D depth-map continuity / speckle filter
+    // Stage 2B: Per-view 2D depth-map speckle filter + verified small-hole closure (preserves slopes & roofs, eliminates voids!)
     const cleanDepthY = new Float32Array(mapW * mapH).fill(NaN);
-    const localTol = Math.max(0.8, aglI * 0.025);
     const localMedScratch: number[] = [];
 
     for (let gy = 0; gy < mapH; gy++) {
@@ -2438,7 +2895,31 @@ export async function runStep2DenseMVS(
           localMedScratch.push(y0);
           localMedScratch.sort((a, b) => a - b);
           const med = localMedScratch[Math.floor(localMedScratch.length / 2)];
-          cleanDepthY[idx] = Math.abs(y0 - med) > localTol * 0.5 ? med : y0;
+          cleanDepthY[idx] = Math.abs(y0 - med) > localTol * 0.65 ? med : y0;
+        }
+      }
+    }
+
+    // Stage 2B-2: Small-hole closure inside continuous surfaces (closes 1–2 cell micro-voids without bleeding across cliffs)
+    const closedDepthY = new Float32Array(cleanDepthY);
+    for (let gy = 1; gy < mapH - 1; gy++) {
+      for (let gx = 1; gx < mapW - 1; gx++) {
+        const idx = gy * mapW + gx;
+        if (!Number.isNaN(cleanDepthY[idx])) continue;
+        localMedScratch.length = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const yn = cleanDepthY[(gy + dy) * mapW + (gx + dx)];
+            if (!Number.isNaN(yn)) localMedScratch.push(yn);
+          }
+        }
+        if (localMedScratch.length >= 4) {
+          localMedScratch.sort((a, b) => a - b);
+          const span = localMedScratch[localMedScratch.length - 1] - localMedScratch[0];
+          if (span <= localTol * 1.15) {
+            closedDepthY[idx] = localMedScratch[Math.floor(localMedScratch.length / 2)];
+          }
         }
       }
     }
@@ -2450,7 +2931,7 @@ export async function runStep2DenseMVS(
       stride,
       imgW: w,
       imgH: h,
-      depthY: cleanDepthY,
+      depthY: closedDepthY,
     };
   }
 
@@ -2708,17 +3189,41 @@ export async function runStep2DenseMVS(
             const y10 = depthArr[idx00 + 1];
             const y01 = depthArr[idx00 + mapW];
             const y11 = depthArr[idx00 + mapW + 1];
-            if (
-              !Number.isNaN(y00) &&
-              !Number.isNaN(y10) &&
-              !Number.isNaN(y01) &&
-              !Number.isNaN(y11)
-            ) {
+            const v00 = !Number.isNaN(y00);
+            const v10 = !Number.isNaN(y10);
+            const v01 = !Number.isNaN(y01);
+            const v11 = !Number.isNaN(y11);
+            if (v00 && v10 && v01 && v11) {
               const qMin = Math.min(y00, y10, y01, y11);
               const qMax = Math.max(y00, y10, y01, y11);
-              // Never interpolate across building roofs or depth discontinuities!
               if (qMax - qMin <= quadJumpTol) {
                 yI = (y00 * (1 - tx) + y10 * tx) * (1 - ty) + (y01 * (1 - tx) + y11 * tx) * ty;
+              } else {
+                // On sharp edges (building roofs / cliffs), snap to nearest corner instead of punching a void!
+                const nx = tx < 0.5 ? 0 : 1;
+                const ny = ty < 0.5 ? 0 : 1;
+                yI = ny === 0 ? (nx === 0 ? y00 : y10) : nx === 0 ? y01 : y11;
+              }
+            } else {
+              // Partial-quad fallback: interpolate from valid corners if consistent (prevents edge voids!)
+              let wSum = 0;
+              let yAcc = 0;
+              let pMin = Infinity;
+              let pMax = -Infinity;
+              let vCnt = 0;
+              const addCorner = (yv: number, wgt: number) => {
+                vCnt++;
+                if (yv < pMin) pMin = yv;
+                if (yv > pMax) pMax = yv;
+                yAcc += yv * wgt;
+                wSum += wgt;
+              };
+              if (v00) addCorner(y00, (1 - tx) * (1 - ty));
+              if (v10) addCorner(y10, tx * (1 - ty));
+              if (v01) addCorner(y01, (1 - tx) * ty);
+              if (v11) addCorner(y11, tx * ty);
+              if (vCnt >= 2 && wSum > 0.15 && pMax - pMin <= quadJumpTol) {
+                yI = yAcc / wSum;
               }
             }
           }
@@ -2903,7 +3408,7 @@ export async function runStep2DenseMVS(
 
   const { widthM, depthM } = step1Terrain;
   const maxGridDim =
-    opts.meshResolution === 'high' ? 200 : opts.meshResolution === 'low' ? 96 : 144;
+    opts.meshResolution === 'high' ? 280 : opts.meshResolution === 'low' ? 128 : 192;
   const gridCols =
     widthM >= depthM
       ? maxGridDim
@@ -2987,7 +3492,11 @@ export async function runStep2DenseMVS(
   }
   hasCell.set(prunedHasCell);
 
-  // Local 3x3 neighborhood median + MAD Statistical Outlier Removal
+  // Feature-preserving 3D Statistical Outlier Removal:
+  // Computes BOTH own-cell tight distribution AND 3x3 neighborhood MAD so isolated noise spikes are
+  // removed while sharp vertical structures (buildings, stockpiles, cliffs, pit walls) are NEVER wiped out!
+  const ownMedGrid = new Float32Array(totalCells);
+  const ownMadGrid = new Float32Array(totalCells);
   const nbrMedGrid = new Float32Array(totalCells);
   const nbrMadGrid = new Float32Array(totalCells);
   const sorScratch: number[] = [];
@@ -2997,6 +3506,24 @@ export async function runStep2DenseMVS(
     for (let c = 0; c < gridCols; c++) {
       const idx = r * gridCols + c;
       if (!hasCell[idx]) continue;
+
+      // Own-cell median & MAD (preserves building roofs & steep slopes when cell has >= 4 points)
+      const ownArr = cellYs[idx];
+      if (ownArr.length >= 4) {
+        const ownMed = ownArr[Math.floor(ownArr.length / 2)];
+        sorDevScratch.length = ownArr.length;
+        for (let k = 0; k < ownArr.length; k++) {
+          sorDevScratch[k] = Math.abs(ownArr[k] - ownMed);
+        }
+        sorDevScratch.sort((a, b) => a - b);
+        const ownMad = sorDevScratch[Math.floor(sorDevScratch.length / 2)] * 1.4826;
+        ownMedGrid[idx] = ownMed;
+        ownMadGrid[idx] = Math.max(filterProfile.sorMinM * 1.25, ownMad * filterProfile.sorMadMult * 1.25);
+      } else {
+        ownMedGrid[idx] = NaN;
+        ownMadGrid[idx] = 0;
+      }
+
       sorScratch.length = 0;
       for (let dr = -1; dr <= 1; dr++) {
         const rr = r + dr;
@@ -3044,15 +3571,19 @@ export async function runStep2DenseMVS(
       if (col < 0 || col >= gridCols || row < 0 || row >= gridRows) continue;
       const idx = row * gridCols + col;
       if (!hasCell[idx]) continue;
-      if (Math.abs(sy[j] - nbrMedGrid[idx]) <= nbrMadGrid[idx]) {
+      const yv = sy[j];
+      const passNbr = Math.abs(yv - nbrMedGrid[idx]) <= nbrMadGrid[idx];
+      const passOwn =
+        !Number.isNaN(ownMedGrid[idx]) && Math.abs(yv - ownMedGrid[idx]) <= ownMadGrid[idx];
+      if (passNbr || passOwn) {
         const gi = base + j;
         keptMask[gi] = 1;
         finalCount++;
         const cc = cleanCellCnt[idx];
         if (cc < MAX_CELL_SAMPLES) {
-          cleanCellYs[idx].push(sy[j]);
+          cleanCellYs[idx].push(yv);
         } else if (((gi * 2654435761) >>> 0) % (cc + 1) < MAX_CELL_SAMPLES) {
-          cleanCellYs[idx][gi % MAX_CELL_SAMPLES] = sy[j];
+          cleanCellYs[idx][gi % MAX_CELL_SAMPLES] = yv;
         }
         cleanCellCnt[idx] = cc + 1;
       }
@@ -3686,55 +4217,47 @@ export async function runStep3OrthomosaicAndDSM(
     return dsmTerrain;
   }
 
-  const { widthM, depthM, gridCols, gridRows, elevations } = dsmTerrain;
-  const autoOrthoMaxDim = template === 'rapid' ? 840 : template === '3d_models' ? 1440 : 1200;
+  const { widthM, depthM, gridCols, gridRows, elevations, minElevM, maxElevM } = dsmTerrain;
+  const maxSpanM = Math.max(1, widthM, depthM);
+  const maxAllowedDim =
+    s3Opts.resolutionMode === 'custom' ? 8192 : template === 'rapid' ? 3072 : 8192;
+  const minAutoDim = template === 'rapid' ? 1400 : 2048;
+
+  // True 1x GSD target resolution (matches Pix4Dmapper Automatic 1x GSD or user Custom cm/px)
+  const targetGsdCmPx =
+    s3Opts.resolutionMode === 'custom'
+      ? Math.max(0.25, s3Opts.customResolutionCmPx)
+      : Math.max(0.5, dsmTerrain.gsdCmPx || 2.5);
+  const nativeTargetDim = Math.round(maxSpanM / (targetGsdCmPx / 100));
   const orthoMaxDim =
     s3Opts.resolutionMode === 'custom'
-      ? Math.max(
-          400,
-          Math.min(
-            2048,
-            Math.round(Math.max(widthM, depthM) / (Math.max(0.5, s3Opts.customResolutionCmPx) / 100))
-          )
-        )
-      : autoOrthoMaxDim;
-  const srcMaxDim = Math.max(800, Math.min(1600, orthoMaxDim));
+      ? Math.max(400, Math.min(maxAllowedDim, nativeTargetDim))
+      : Math.max(minAutoDim, Math.min(maxAllowedDim, nativeTargetDim));
 
-  const poses: CameraPose6DoF[] = workImages.map((im) => ({
-    cx: im.localX,
-    cy: im.localY,
-    cz: im.localZ,
-    R: buildWorldToCamMatrix(im.omegaDeg || 0, im.phiDeg || 0, im.kappaDeg || 0),
-  }));
-  const rawIntrs: SolvedIntrinsics[] = workImages.map((im) => buildIntrinsicsFromCamera(im, camera));
-  const undistIntrs: SolvedIntrinsics[] = rawIntrs.map((ir) => ({
-    fx: ir.fx,
-    fy: ir.fy,
-    cx: 0.5,
-    cy: 0.5,
-    k1: 0,
-    k2: 0,
-    aspect: ir.aspect,
-  }));
-
-  const buffers: Array<DecodedImageBuffer | null> = new Array(n).fill(null);
-  for (let i = 0; i < n; i++) {
-    if (isCancelled?.()) return dsmTerrain;
-    onProgress?.(
-      6 + (i / n) * 28,
-      `Step 3/3 — Undistorting high-resolution photo ${i + 1}/${n} (${workImages[i].filename})...`
-    );
-    const rawBuf = await decodeDroneImagePixels(workImages[i], srcMaxDim, pixelProvider);
-    buffers[i] = rawBuf ? undistortImageBuffer(rawBuf, rawIntrs[i]) : null;
-    await yieldFrame();
-  }
-
-  const orthoWidth =
+  let orthoWidth =
     widthM >= depthM ? orthoMaxDim : Math.max(256, Math.round((widthM / depthM) * orthoMaxDim));
-  const orthoHeight =
+  let orthoHeight =
     depthM >= widthM ? orthoMaxDim : Math.max(256, Math.round((depthM / widthM) * orthoMaxDim));
 
-  const orthoRgba = new Uint8ClampedArray(orthoWidth * orthoHeight * 4);
+  // Enforce safe 67.1MP canvas/memory ceiling (8192 x 8192 max)
+  const MAX_TOTAL_ORTHO_PX = 67_108_864;
+  if (orthoWidth * orthoHeight > MAX_TOTAL_ORTHO_PX) {
+    const shrink = Math.sqrt(MAX_TOTAL_ORTHO_PX / (orthoWidth * orthoHeight));
+    orthoWidth = Math.max(256, Math.floor(orthoWidth * shrink));
+    orthoHeight = Math.max(256, Math.floor(orthoHeight * shrink));
+  }
+
+  // Decode source photos at high native resolution (1 photo in RAM at a time)
+  const srcMaxDim =
+    template === 'rapid'
+      ? 2400
+      : s3Opts.resolutionMode === 'custom' && s3Opts.customResolutionCmPx <= 1.5
+        ? 5472
+        : 4096;
+
+  const actualOrthoGsdCm = ((widthM / Math.max(1, orthoWidth)) * 100).toFixed(2);
+  const totalOrthoPx = orthoWidth * orthoHeight;
+  const orthoRgba = new Uint8ClampedArray(totalOrthoPx * 4);
   if (!s3Opts.orthoTransparency) {
     for (let k = 0; k < orthoRgba.length; k += 4) {
       orthoRgba[k] = 18;
@@ -3744,94 +4267,239 @@ export async function runStep3OrthomosaicAndDSM(
     }
   }
 
-  const camMeta = workImages.map((_, idx) => {
-    const maxDy = Math.max(15, poses[idx].cy - dsmTerrain.minElevM + 8);
-    const tanX = 1 / (2 * undistIntrs[idx].fx);
-    const tanZ = 1 / (2 * undistIntrs[idx].fy);
-    const maxRadius = Math.hypot(maxDy * tanX, maxDy * tanZ) * 1.25;
-    return {
-      pose: poses[idx],
-      intr: undistIntrs[idx],
-      buf: buffers[idx],
-      minX: poses[idx].cx - maxRadius,
-      maxX: poses[idx].cx + maxRadius,
-      minZ: poses[idx].cz - maxRadius,
-      maxZ: poses[idx].cz + maxRadius,
+  // Compact 4-byte/pixel blending accumulators for sharp nadir-dominant seamline blending
+  const maxW16 = new Uint16Array(totalOrthoPx);
+  const wAcc16 = new Uint16Array(totalOrthoPx);
+
+  const halfW = widthM * 0.5;
+  const halfD = depthM * 0.5;
+  const invOrthoW = 1 / Math.max(1, orthoWidth - 1);
+  const invOrthoH = 1 / Math.max(1, orthoHeight - 1);
+  const gridScaleX = (gridCols - 1) / Math.max(1e-6, widthM);
+  const gridScaleZ = (gridRows - 1) / Math.max(1e-6, depthM);
+  const maxColIdx = gridCols - 2;
+  const maxRowIdx = gridRows - 2;
+  const zLowPlane = minElevM - 5;
+  const zHighPlane = maxElevM + 5;
+
+  // Stream photos 1-by-1: zero multi-image RAM bloat, zero double-interpolation undistort blur!
+  for (let i = 0; i < n; i++) {
+    if (isCancelled?.()) return dsmTerrain;
+    const im = workImages[i];
+    onProgress?.(
+      6 + (i / n) * 88,
+      `Step 3/3 — Projecting full-res photo ${i + 1}/${n} into ${orthoWidth}×${orthoHeight}px (${actualOrthoGsdCm} cm/px) orthomosaic (${im.filename})...`
+    );
+    await yieldFrame();
+
+    const rawBuf = await decodeDroneImagePixels(im, srcMaxDim, pixelProvider, true);
+    if (!rawBuf) continue;
+
+    const pose: CameraPose6DoF = {
+      cx: im.localX,
+      cy: im.localY,
+      cz: im.localZ,
+      R: buildWorldToCamMatrix(im.omegaDeg || 0, im.phiDeg || 0, im.kappaDeg || 0),
     };
-  });
+    const intr = buildIntrinsicsFromCamera(im, camera);
 
-  const sampleDsm = (wx: number, wz: number): number => {
-    const u = ((wx + widthM / 2) / widthM) * (gridCols - 1);
-    const v = ((wz + depthM / 2) / depthM) * (gridRows - 1);
-    const c0 = Math.max(0, Math.min(gridCols - 2, Math.floor(u)));
-    const r0 = Math.max(0, Math.min(gridRows - 2, Math.floor(v)));
-    const fu = Math.max(0, Math.min(1, u - c0));
-    const fv = Math.max(0, Math.min(1, v - r0));
-    const h00 = elevations[r0 * gridCols + c0];
-    const h10 = elevations[r0 * gridCols + c0 + 1];
-    const h01 = elevations[(r0 + 1) * gridCols + c0];
-    const h11 = elevations[(r0 + 1) * gridCols + c0 + 1];
-    return (h00 * (1 - fu) + h10 * fu) * (1 - fv) + (h01 * (1 - fu) + h11 * fu) * fv;
-  };
+    // Compute exact tight world footprint [minX..maxX, minZ..maxZ] by ray-casting 5x5 image grid
+    let fpMinX = Infinity;
+    let fpMaxX = -Infinity;
+    let fpMinZ = Infinity;
+    let fpMaxZ = -Infinity;
+    let validCorners = 0;
 
-  const orthoValidMask = new Uint8Array(orthoWidth * orthoHeight);
-
-  for (let py = 0; py < orthoHeight; py++) {
-    if (py % 32 === 0) {
-      if (isCancelled?.()) return dsmTerrain;
-      onProgress?.(
-        36 + (py / orthoHeight) * 58,
-        `Step 3/3 — 6-DoF orthorectifying & feather-blending true orthomosaic (${py}/${orthoHeight} rows)...`
-      );
-      await yieldFrame();
+    for (let gv = 0; gv <= 4; gv++) {
+      const v = gv * 0.25;
+      for (let gu = 0; gu <= 4; gu++) {
+        const u = gu * 0.25;
+        const ray = unprojectRay6DoF(u, v, pose, intr, true);
+        if (ray.dy >= -0.05) continue;
+        const tLow = (zLowPlane - pose.cy) / ray.dy;
+        const tHigh = (zHighPlane - pose.cy) / ray.dy;
+        if (tLow > 0.5 && tLow < 5000) {
+          const x = pose.cx + ray.dx * tLow;
+          const z = pose.cz + ray.dz * tLow;
+          if (x < fpMinX) fpMinX = x;
+          if (x > fpMaxX) fpMaxX = x;
+          if (z < fpMinZ) fpMinZ = z;
+          if (z > fpMaxZ) fpMaxZ = z;
+          validCorners++;
+        }
+        if (tHigh > 0.5 && tHigh < 5000) {
+          const x = pose.cx + ray.dx * tHigh;
+          const z = pose.cz + ray.dz * tHigh;
+          if (x < fpMinX) fpMinX = x;
+          if (x > fpMaxX) fpMaxX = x;
+          if (z < fpMinZ) fpMinZ = z;
+          if (z > fpMaxZ) fpMaxZ = z;
+          validCorners++;
+        }
+      }
     }
 
-    const wz = -depthM / 2 + (py / (orthoHeight - 1)) * depthM;
-    const rowCams = camMeta.filter((c) => c.buf !== null && wz >= c.minZ && wz <= c.maxZ);
-    if (rowCams.length === 0) continue;
+    if (validCorners < 8) {
+      const maxDy = Math.max(15, pose.cy - minElevM + 8);
+      const maxRadius = Math.hypot(maxDy / (2 * intr.fx), maxDy / (2 * intr.fy)) * 1.4;
+      fpMinX = pose.cx - maxRadius;
+      fpMaxX = pose.cx + maxRadius;
+      fpMinZ = pose.cz - maxRadius;
+      fpMaxZ = pose.cz + maxRadius;
+    }
 
-    for (let px = 0; px < orthoWidth; px++) {
-      const wx = -widthM / 2 + (px / (orthoWidth - 1)) * widthM;
-      const hVal = sampleDsm(wx, wz);
+    const px0 = Math.max(0, Math.floor(((fpMinX + halfW) / widthM) * (orthoWidth - 1)) - 2);
+    const px1 = Math.min(orthoWidth - 1, Math.ceil(((fpMaxX + halfW) / widthM) * (orthoWidth - 1)) + 2);
+    const py0 = Math.max(0, Math.floor(((fpMinZ + halfD) / depthM) * (orthoHeight - 1)) - 2);
+    const py1 = Math.min(orthoHeight - 1, Math.ceil(((fpMaxZ + halfD) / depthM) * (orthoHeight - 1)) + 2);
+    if (px0 > px1 || py0 > py1) continue;
 
-      let rSum = 0;
-      let gSum = 0;
-      let bSum = 0;
-      let wSum = 0;
+    const R0 = pose.R[0], R1 = pose.R[1], R2 = pose.R[2];
+    const R3 = pose.R[3], R4 = pose.R[4], R5 = pose.R[5];
+    const R6 = pose.R[6], R7 = pose.R[7], R8 = pose.R[8];
+    const camX = pose.cx, camY = pose.cy, camZ = pose.cz;
+    const fx = intr.fx, fy = intr.fy, icx = intr.cx, icy = intr.cy;
+    const k1 = intr.k1, k2 = intr.k2;
+    const hasDist = k1 !== 0 || k2 !== 0;
 
-      for (let ci = 0; ci < rowCams.length; ci++) {
-        const cm = rowCams[ci];
-        if (wx < cm.minX || wx > cm.maxX) continue;
-        const proj = projectPoint6DoF(wx, hVal, wz, cm.pose, cm.intr, false);
-        if (!proj || proj.u < 0.01 || proj.u > 0.99 || proj.v < 0.01 || proj.v > 0.99) continue;
+    const srcW = rawBuf.width;
+    const srcH = rawBuf.height;
+    const srcW1 = srcW - 1;
+    const srcH1 = srcH - 1;
+    const srcWLimit = srcW - 1.001;
+    const srcHLimit = srcH - 1.001;
+    const srcRgba = rawBuf.rgba;
+    const srcRowStride = srcW * 4;
 
-        const buf = cm.buf!;
-        const sx = proj.u * (buf.width - 1);
-        const sy = proj.v * (buf.height - 1);
-        if (buf.rgba[(Math.round(sy) * buf.width + Math.round(sx)) * 4 + 3] < 200) continue;
-
-        const du = proj.u - 0.5;
-        const dv = proj.v - 0.5;
-        const radial = Math.min(0.995, (du * du + dv * dv) * 3.85);
-        const edgeDist = Math.min(proj.u, 1 - proj.u, proj.v, 1 - proj.v);
-        const edgeFade = Math.min(1, edgeDist / 0.06);
-        const weight = (Math.pow(1 - radial, 3) + 0.001) * edgeFade;
-
-        const [cr, cg, cb] = sampleRgbBilinear(buf, sx, sy);
-        rSum += cr * weight;
-        gSum += cg * weight;
-        bSum += cb * weight;
-        wSum += weight;
+    for (let py = py0; py <= py1; py++) {
+      if ((py - py0) % 192 === 191) {
+        if (isCancelled?.()) return dsmTerrain;
+        await yieldFrame();
       }
 
-      if (wSum > 0) {
-        const pIdx = py * orthoWidth + px;
-        const outIdx = pIdx * 4;
-        orthoRgba[outIdx] = Math.round(rSum / wSum);
-        orthoRgba[outIdx + 1] = Math.round(gSum / wSum);
-        orthoRgba[outIdx + 2] = Math.round(bSum / wSum);
-        orthoRgba[outIdx + 3] = 255;
-        orthoValidMask[pIdx] = 1;
+      const wz = -halfD + py * invOrthoH * depthM;
+      const dz = wz - camZ;
+      const gv = (wz + halfD) * gridScaleZ;
+      let r0 = gv | 0;
+      if (r0 < 0) r0 = 0;
+      else if (r0 > maxRowIdx) r0 = maxRowIdx;
+      const fv = gv < 0 ? 0 : gv > maxRowIdx + 1 ? 1 : gv - r0;
+      const oneMinusFv = 1 - fv;
+      const rowBase0 = r0 * gridCols;
+      const rowBase1 = rowBase0 + gridCols;
+      const orthoRowBase = py * orthoWidth;
+
+      const R2dz = R2 * dz;
+      const R5dz = R5 * dz;
+      const R8dz = R8 * dz;
+
+      for (let px = px0; px <= px1; px++) {
+        const wx = -halfW + px * invOrthoW * widthM;
+
+        // Inline bilinear DSM surface height lookup
+        const gu = (wx + halfW) * gridScaleX;
+        let c0 = gu | 0;
+        if (c0 < 0) c0 = 0;
+        else if (c0 > maxColIdx) c0 = maxColIdx;
+        const fu = gu < 0 ? 0 : gu > maxColIdx + 1 ? 1 : gu - c0;
+        const h0 = elevations[rowBase0 + c0] * (1 - fu) + elevations[rowBase0 + c0 + 1] * fu;
+        const h1 = elevations[rowBase1 + c0] * (1 - fu) + elevations[rowBase1 + c0 + 1] * fu;
+        const hVal = h0 * oneMinusFv + h1 * fv;
+
+        // Inline 6-DoF Brown-Conrady projection directly into native raw photo pixels
+        const dx = wx - camX;
+        const dy = hVal - camY;
+        const zc = R6 * dx + R7 * dy + R8dz;
+        if (zc <= 0.5) continue;
+
+        const invZc = 1 / zc;
+        const xn = (R0 * dx + R1 * dy + R2dz) * invZc;
+        const yn = (R3 * dx + R4 * dy + R5dz) * invZc;
+        let xd = xn;
+        let yd = yn;
+        if (hasDist) {
+          const r2 = xn * xn + yn * yn;
+          if (r2 > 2.25) continue; // Reject extreme beyond-FOV foldback
+          const rad = 1 + k1 * r2 + k2 * r2 * r2;
+          xd = xn * rad;
+          yd = yn * rad;
+        }
+
+        const u = icx + fx * xd;
+        if (u < 0.005 || u > 0.995) continue;
+        const v = icy + fy * yd;
+        if (v < 0.005 || v > 0.995) continue;
+
+        // Nadir-dominant seamline weight: strongly favors straight-down center of closest photo
+        const du = u - icx;
+        const dv = v - icy;
+        const radial = Math.min(0.995, (du * du + dv * dv) * 3.85);
+        const oneMinusRad = 1 - radial;
+        const radialW = oneMinusRad * oneMinusRad * oneMinusRad * oneMinusRad;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        const nadirCos = distSq > 1e-4 ? Math.max(0.05, -dy / Math.sqrt(distSq)) : 1;
+        const nadirW = nadirCos * nadirCos * nadirCos;
+
+        let edgeDist = u < 1 - u ? u : 1 - u;
+        const vEdge = v < 1 - v ? v : 1 - v;
+        if (vEdge < edgeDist) edgeDist = vEdge;
+        const edgeFade = edgeDist >= 0.04 ? 1 : edgeDist * 25;
+
+        const w16 = Math.max(1, Math.min(16383, Math.round(radialW * nadirW * edgeFade * 16383)));
+
+        const pIdx = orthoRowBase + px;
+        const curMax = maxW16[pIdx];
+        // Skip oblique/distant photos early before even reading source pixels!
+        if (curMax > 0 && w16 < curMax * 0.35) continue;
+
+        // Inline bilinear RGB sampling from full-res raw photo
+        let sx = u * srcW1;
+        let sy = v * srcH1;
+        if (sx < 0) sx = 0;
+        else if (sx > srcWLimit) sx = srcWLimit;
+        if (sy < 0) sy = 0;
+        else if (sy > srcHLimit) sy = srcHLimit;
+
+        const sx0 = sx | 0;
+        const sy0 = sy | 0;
+        const i00 = sy0 * srcRowStride + (sx0 << 2);
+        if (srcRgba[i00 + 3] < 200) continue;
+
+        const sfx = sx - sx0;
+        const sfy = sy - sy0;
+        const sw00 = (1 - sfx) * (1 - sfy);
+        const sw10 = sfx * (1 - sfy);
+        const sw01 = (1 - sfx) * sfy;
+        const sw11 = sfx * sfy;
+        const i10 = i00 + 4;
+        const i01 = i00 + srcRowStride;
+        const i11 = i01 + 4;
+
+        const cr = srcRgba[i00] * sw00 + srcRgba[i10] * sw10 + srcRgba[i01] * sw01 + srcRgba[i11] * sw11;
+        const cg = srcRgba[i00 + 1] * sw00 + srcRgba[i10 + 1] * sw10 + srcRgba[i01 + 1] * sw01 + srcRgba[i11 + 1] * sw11;
+        const cb = srcRgba[i00 + 2] * sw00 + srcRgba[i10 + 2] * sw10 + srcRgba[i01 + 2] * sw01 + srcRgba[i11 + 2] * sw11;
+
+        const outIdx = pIdx << 2;
+        if (curMax === 0 || w16 > curMax * 2.2) {
+          // Clearly superior nadir photo: write crisp native pixel directly (zero ghosting!)
+          orthoRgba[outIdx] = (cr + 0.5) | 0;
+          orthoRgba[outIdx + 1] = (cg + 0.5) | 0;
+          orthoRgba[outIdx + 2] = (cb + 0.5) | 0;
+          orthoRgba[outIdx + 3] = 255;
+          maxW16[pIdx] = w16;
+          wAcc16[pIdx] = w16;
+        } else {
+          // Co-nadir seamline zone: smooth feather blend across seam boundary
+          const prevAcc = wAcc16[pIdx];
+          const nextAcc = prevAcc + w16;
+          const alpha = w16 / nextAcc;
+          orthoRgba[outIdx] = Math.round(orthoRgba[outIdx] + (cr - orthoRgba[outIdx]) * alpha);
+          orthoRgba[outIdx + 1] = Math.round(orthoRgba[outIdx + 1] + (cg - orthoRgba[outIdx + 1]) * alpha);
+          orthoRgba[outIdx + 2] = Math.round(orthoRgba[outIdx + 2] + (cb - orthoRgba[outIdx + 2]) * alpha);
+          orthoRgba[outIdx + 3] = 255;
+          wAcc16[pIdx] = nextAcc > 65535 ? 65535 : nextAcc;
+          if (w16 > curMax) maxW16[pIdx] = w16;
+        }
       }
     }
   }
@@ -3845,7 +4513,7 @@ export async function runStep3OrthomosaicAndDSM(
       const pIdx = oy * orthoWidth + ox;
       const oIdx = pIdx * 4;
       const gIdx = r * gridCols + c;
-      if (orthoValidMask[pIdx]) {
+      if (maxW16[pIdx] > 0) {
         nextRgb[gIdx * 3] = orthoRgba[oIdx];
         nextRgb[gIdx * 3 + 1] = orthoRgba[oIdx + 1];
         nextRgb[gIdx * 3 + 2] = orthoRgba[oIdx + 2];
@@ -3861,7 +4529,7 @@ export async function runStep3OrthomosaicAndDSM(
 
   onProgress?.(
     100,
-    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px True Orthomosaic & DSM generated${disabledCount > 0 ? ` (${disabledCount.toLocaleString()} disabled points excluded)` : ''}`
+    `Step 3/3 complete — ${orthoWidth}×${orthoHeight}px (${actualOrthoGsdCm} cm/px) True Orthomosaic & DSM generated${disabledCount > 0 ? ` (${disabledCount.toLocaleString()} disabled points excluded)` : ''}`
   );
 
   return {

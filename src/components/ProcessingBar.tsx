@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Loader2, Play, SlidersHorizontal, Square } from 'lucide-react';
+import { Check, Loader2, Play, RefreshCw, SlidersHorizontal, Square } from 'lucide-react';
 import type {
   AllProcessingOptions,
   ContourSettings,
@@ -28,6 +28,9 @@ interface ProcessingBarProps {
   unitSystem: UnitSystem;
   onStartProcessing: () => void;
   onStopProcessing: () => void;
+  canReoptimize?: boolean;
+  markedGcpCount?: number;
+  onReoptimize?: () => void;
 }
 
 const STEP_META: Array<{
@@ -73,6 +76,9 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
   unitSystem,
   onStartProcessing,
   onStopProcessing,
+  canReoptimize = false,
+  markedGcpCount = 0,
+  onReoptimize,
 }) => {
   const [optionsOpen, setOptionsOpen] = useState(false);
   const anySelected = selectedSteps.step1 || selectedSteps.step2 || selectedSteps.step3;
@@ -166,6 +172,19 @@ export const ProcessingBar: React.FC<ProcessingBarProps> = ({
               ({processingOptions.step2.pointDensity} · {processingOptions.step2.minMatches}v)
             </span>
           </button>
+
+          {canReoptimize && onReoptimize && (
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={onReoptimize}
+              title="Reoptimize Step 1 sparse point cloud and cameras to true survey GCP locations"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-semibold whitespace-nowrap bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Reoptimize ({markedGcpCount} GCP{markedGcpCount === 1 ? '' : 's'})
+            </button>
+          )}
         </div>
 
         {/* Right side: GPU Info & Start/Stop Processing Action */}

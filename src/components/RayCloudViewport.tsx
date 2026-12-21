@@ -11,8 +11,10 @@ import {
   Download,
   EyeOff,
   Lasso,
+  LocateFixed,
   MousePointer2,
   Pentagon,
+  RefreshCw,
   RotateCcw,
   Ruler,
   SlidersHorizontal,
@@ -23,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CameraIntrinsics,
   ContourLine,
   CRSDefinition,
   DroneImage,
@@ -39,7 +42,12 @@ import type {
 } from '../types/photogrammetry';
 import { localToWGS84, METERS_TO_US_FT, projectWGS84ToCRS } from '../lib/geospatial/crsDatabase';
 import { computeMeasurementMetrics } from '../lib/geospatial/measurements';
-import { hypsometricColor, renderOrthomosaicCanvas, sampleTerrainElevation } from '../lib/geospatial/terrainEngine';
+import {
+  hypsometricColor,
+  renderOrthomosaicCanvas,
+  sampleTerrainElevation,
+  triangulateGcpFromMarks,
+} from '../lib/geospatial/terrainEngine';
 import { triggerFileDownload } from '../lib/exporters/orthoExporter';
 import { buildWorldToCamMatrix } from '../lib/photogrammetry/sfmMath';
 
@@ -74,6 +82,8 @@ interface RayCloudViewportProps {
   unitSystem: UnitSystem;
   onUnitSystemChange: (u: UnitSystem) => void;
   selectedGcpId: string | null;
+  camera?: CameraIntrinsics;
+  onReoptimizeBundle?: () => string | void;
 }
 
 const M3_TO_YD3 = 1.30795062;
@@ -81,6 +91,75 @@ const M2_TO_FT2 = METERS_TO_US_FT * METERS_TO_US_FT;
 
 const _targetPos = new THREE.Vector3();
 const _targetLook = new THREE.Vector3();
+
+function disposeGroupDeep(grp: THREE.Group): void {
+  const disposableGeoms = new Set<THREE.BufferGeometry>();
+  const disposableMats = new Set<THREE.Material>();
+  const disposableTex = new Set<THREE.Texture>();
+
+  grp.traverse((obj) => {
+    const meshLike = obj as THREE.Mesh | THREE.Line | THREE.LineSegments | THREE.Sprite;
+    if ('geometry' in meshLike && meshLike.geometry) {
+      disposableGeoms.add(meshLike.geometry as THREE.BufferGeometry);
+    }
+    if ('material' in meshLike && meshLike.material) {
+      const mats = Array.isArray(meshLike.material) ? meshLike.material : [meshLike.material];
+      for (const m of mats) {
+        disposableMats.add(m);
+        if ('map' in m && (m as THREE.SpriteMaterial).map) {
+          disposableTex.add((m as THREE.SpriteMaterial).map as THREE.Texture);
+        }
+      }
+    }
+  });
+
+  while (grp.children.length > 0) grp.remove(grp.children[0]);
+  for (const t of disposableTex) t.dispose();
+  for (const m of disposableMats) m.dispose();
+  for (const g of disposableGeoms) g.dispose();
+}
+
+function createGcpLabelSprite(
+  text: string,
+  bgHex: string,
+  borderHex: string,
+  textHex: string,
+  scaleW: number
+): THREE.Sprite {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 56;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = bgHex;
+    ctx.strokeStyle = borderHex;
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(4, 6, canvas.width - 8, canvas.height - 12, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = 'bold 23px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillStyle = textHex;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1, canvas.width - 24);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(scaleW, scaleW * (56 / 256), 1);
+  sprite.renderOrder = 12;
+  return sprite;
+}
 
 function buildTerrainGeometry(terrain: TerrainDataset, shading: ShadingMode): THREE.BufferGeometry {
   const { widthM, depthM, gridCols, gridRows, elevations, coverageMask, minElevM, maxElevM } = terrain;
@@ -164,9 +243,12 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
   unitSystem,
   onUnitSystemChange,
   selectedGcpId,
+  camera: droneCamera,
+  onReoptimizeBundle,
 }) => {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const [webglLost, setWebglLost] = useState(false);
+  const [reoptBanner, setReoptBanner] = useState<string | null>(null);
 
   const [shadingMode, setShadingMode] = useState<ShadingMode>('rgb');
   const [measureMode, setMeasureMode] = useState<MeasurementMode>('orbit');
@@ -669,6 +751,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       controls.dispose();
+      disposeGroupDeep(gcpsGroup);
       terrainGeom.dispose();
       terrainMat.dispose();
       orthoTexture.dispose();
@@ -722,8 +805,13 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
     const mat = refs.terrainMesh.material as THREE.MeshStandardMaterial;
     if (shadingMode === 'rgb') {
-      const texW = Math.min(1440, Math.max(512, terrain.orthoWidth ?? 1024));
-      const texH = Math.min(1440, Math.max(512, terrain.orthoHeight ?? Math.round((texW * terrain.depthM) / Math.max(1, terrain.widthM))));
+      const maxGpuTex = Math.min(4096, refs.renderer.capabilities.maxTextureSize || 4096);
+      const rawW = terrain.orthoWidth ?? 2048;
+      const rawH =
+        terrain.orthoHeight ?? Math.round((rawW * terrain.depthM) / Math.max(1, terrain.widthM));
+      const scale = Math.min(1, maxGpuTex / Math.max(1, rawW, rawH));
+      const texW = Math.max(512, Math.round(rawW * scale));
+      const texH = Math.max(512, Math.round(rawH * scale));
       const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', texW, texH);
       const nextTex = new THREE.CanvasTexture(orthoCanvas);
       nextTex.colorSpace = THREE.SRGBColorSpace;
@@ -1287,75 +1375,289 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     refs.requestRender();
   }, [images, completedSteps.step1, terrain.widthM, terrain.depthM]);
 
-  // GCPs & RayCloud Observation Rays
+  // GCPs (True Survey + Clicked/Triangulated Target Positions) & RayCloud Observation Rays
   useEffect(() => {
     const refs = sceneRefs.current;
     if (!refs) return;
     const grp = refs.gcpsGroup;
-    while (grp.children.length > 0) grp.remove(grp.children[0]);
+    disposeGroupDeep(grp);
 
-    const poleGeom = new THREE.CylinderGeometry(0.22, 0.22, 5.2, 10);
-    const ringGeom = new THREE.RingGeometry(1.4, 2.3, 24);
-    const prismGeom = new THREE.OctahedronGeometry(1.15, 0);
+    if (gcps.length === 0) {
+      refs.requestRender();
+      return;
+    }
+
+    const sceneSpan = Math.max(60, terrain.widthM, terrain.depthM);
+    const mScale = Math.max(0.65, Math.min(2.6, sceneSpan / 145));
+
+    // Median tie-point Y as fallback ground elevation for live triangulation if needed
+    let sceneGroundY = 0;
+    if (terrain.tiePointCount > 0) {
+      const ys: number[] = [];
+      const step = Math.max(1, Math.floor(terrain.tiePointCount / 400));
+      for (let i = 0; i < terrain.tiePointCount; i += step) {
+        const y = terrain.tiePointPositions[i * 3 + 1];
+        if (Number.isFinite(y)) ys.push(y);
+      }
+      if (ys.length > 0) {
+        ys.sort((a, b) => a - b);
+        sceneGroundY = ys[Math.floor(ys.length * 0.5)];
+      }
+    }
+
+    const poleGeom = new THREE.CylinderGeometry(0.18 * mScale, 0.18 * mScale, 4.4 * mScale, 10);
+    const ringGeom = new THREE.RingGeometry(1.25 * mScale, 2.05 * mScale, 24);
+    const selectedRingGeom = new THREE.RingGeometry(2.3 * mScale, 2.85 * mScale, 24);
+    const prismGeom = new THREE.OctahedronGeometry(1.05 * mScale, 0);
+    const clickedSphereGeom = new THREE.SphereGeometry(0.75 * mScale, 14, 14);
+    const clickedRingGeom = new THREE.RingGeometry(1.15 * mScale, 1.85 * mScale, 24);
+
+    const poleMat = new THREE.MeshStandardMaterial({
+      color: '#e2e8f0',
+      metalness: 0.7,
+      roughness: 0.25,
+    });
+    const clickedSphereMat = new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: '#f59e0b',
+      emissiveIntensity: 0.45,
+      metalness: 0.2,
+      roughness: 0.3,
+    });
+    const clickedRingMat = new THREE.MeshBasicMaterial({
+      color: '#f59e0b',
+      side: THREE.DoubleSide,
+    });
+
+    const offsetLineCoords: number[] = [];
+    const crossHairCoords: number[] = [];
+    const selectedRayCoords: number[] = [];
+    const otherRayCoords: number[] = [];
+
+    let maxAbsExtent = sceneSpan;
 
     for (const gcp of gcps) {
       const isSelected = gcp.id === selectedGcpId;
       const isCheck = gcp.type === 'checkpoint';
-      const accentHex = isSelected ? '#f59e0b' : isCheck ? '#a78bfa' : '#14b8a6';
+      const surveyHex = isCheck ? '#a78bfa' : gcp.type === '2d_gcp' ? '#38bdf8' : '#14b8a6';
 
-      const marker = new THREE.Group();
-      marker.position.set(gcp.localX, gcp.localY, gcp.localZ);
-
-      const pole = new THREE.Mesh(
-        poleGeom,
-        new THREE.MeshStandardMaterial({ color: '#e2e8f0', metalness: 0.7, roughness: 0.25 })
+      maxAbsExtent = Math.max(
+        maxAbsExtent,
+        Math.abs(gcp.localX) * 2.2,
+        Math.abs(gcp.localY) * 2.4,
+        Math.abs(gcp.localZ) * 2.2
       );
-      pole.position.y = 2.6;
+
+      // 1. TRUE SURVEY GCP MARKER at (gcp.localX, gcp.localY, gcp.localZ)
+      const surveyMarker = new THREE.Group();
+      surveyMarker.position.set(gcp.localX, gcp.localY, gcp.localZ);
+
+      const pole = new THREE.Mesh(poleGeom, poleMat);
+      pole.position.y = 2.2 * mScale;
 
       const prism = new THREE.Mesh(
         prismGeom,
         new THREE.MeshStandardMaterial({
-          color: accentHex,
-          emissive: accentHex,
-          emissiveIntensity: 0.25,
+          color: surveyHex,
+          emissive: surveyHex,
+          emissiveIntensity: isSelected ? 0.45 : 0.25,
           metalness: 0.3,
           roughness: 0.35,
         })
       );
-      prism.position.y = 5.6;
+      prism.position.y = 4.8 * mScale;
 
       const ring = new THREE.Mesh(
         ringGeom,
-        new THREE.MeshBasicMaterial({ color: accentHex, side: THREE.DoubleSide })
+        new THREE.MeshBasicMaterial({ color: surveyHex, side: THREE.DoubleSide })
       );
       ring.rotation.x = -Math.PI / 2;
-      ring.position.y = 0.18;
+      ring.position.y = 0.14 * mScale;
 
-      marker.add(pole, prism, ring);
-      grp.add(marker);
+      surveyMarker.add(pole, prism, ring);
 
-      if (isSelected && completedSteps.step1) {
-        const rayCoords: number[] = [];
+      if (isSelected) {
+        const selRing = new THREE.Mesh(
+          selectedRingGeom,
+          new THREE.MeshBasicMaterial({ color: '#fbbf24', side: THREE.DoubleSide })
+        );
+        selRing.rotation.x = -Math.PI / 2;
+        selRing.position.y = 0.18 * mScale;
+        surveyMarker.add(selRing);
+      }
+
+      const surveyLabel = createGcpLabelSprite(
+        gcp.label,
+        'rgba(13, 17, 23, 0.88)',
+        surveyHex,
+        '#e2e8f0',
+        11.5 * mScale
+      );
+      surveyLabel.position.set(0, 7.2 * mScale, 0);
+      surveyMarker.add(surveyLabel);
+      grp.add(surveyMarker);
+
+      // 2. CLICKED / TRIANGULATED TARGET MARKER (from >= 2 image target clicks)
+      let compX = gcp.computedLocalX;
+      let compY = gcp.computedLocalY;
+      let compZ = gcp.computedLocalZ;
+      if (
+        (compX === undefined || compY === undefined || compZ === undefined) &&
+        gcp.marks.length >= 2
+      ) {
+        const est = triangulateGcpFromMarks(gcp.marks, images, sceneGroundY, droneCamera);
+        if (est) {
+          compX = est.localX;
+          compY = est.localY;
+          compZ = est.localZ;
+        }
+      }
+
+      if (
+        compX !== undefined &&
+        compY !== undefined &&
+        compZ !== undefined &&
+        Number.isFinite(compX) &&
+        Number.isFinite(compY) &&
+        Number.isFinite(compZ)
+      ) {
+        const offsetDistM = Math.hypot(
+          compX - gcp.localX,
+          compY - gcp.localY,
+          compZ - gcp.localZ
+        );
+
+        const clickedMarker = new THREE.Group();
+        clickedMarker.position.set(compX, compY, compZ);
+
+        const sphere = new THREE.Mesh(clickedSphereGeom, clickedSphereMat);
+        const cRing = new THREE.Mesh(clickedRingGeom, clickedRingMat);
+        cRing.rotation.x = -Math.PI / 2;
+        cRing.position.y = 0.1 * mScale;
+        clickedMarker.add(sphere, cRing);
+
+        if (offsetDistM > 0.12) {
+          const clickLabel = createGcpLabelSprite(
+            `${gcp.label} (clicks)`,
+            'rgba(24, 18, 8, 0.90)',
+            '#f59e0b',
+            '#fde68a',
+            13.5 * mScale
+          );
+          clickLabel.position.set(0, -3.2 * mScale, 0);
+          clickedMarker.add(clickLabel);
+        }
+
+        grp.add(clickedMarker);
+
+        // 3D Orthogonal Crosshair on Clicked Position
+        const arm = 2.4 * mScale;
+        crossHairCoords.push(
+          compX - arm, compY, compZ, compX + arm, compY, compZ,
+          compX, compY - arm, compZ, compX, compY + arm, compZ,
+          compX, compY, compZ - arm, compX, compY, compZ + arm
+        );
+
+        // 3. 3D OFFSET CONNECTOR LINE (Clicked Target <-> True Survey Location)
+        if (offsetDistM > 0.03) {
+          offsetLineCoords.push(
+            compX, compY, compZ,
+            gcp.localX, gcp.localY, gcp.localZ
+          );
+        }
+
+        // 4. CAMERA OBSERVATION RAYS converging onto the Clicked Target Location
         for (const mark of gcp.marks) {
           const cam = images.find((i) => i.id === mark.imageId);
           if (!cam) continue;
-          rayCoords.push(gcp.localX, gcp.localY + 0.3, gcp.localZ, cam.localX, cam.localY, cam.localZ);
+          if (isSelected) {
+            selectedRayCoords.push(compX, compY, compZ, cam.localX, cam.localY, cam.localZ);
+          } else if (offsetDistM > 0.15 || !selectedGcpId) {
+            otherRayCoords.push(compX, compY, compZ, cam.localX, cam.localY, cam.localZ);
+          }
         }
-        if (rayCoords.length > 0) {
-          const rayGeom = new THREE.BufferGeometry();
-          rayGeom.setAttribute('position', new THREE.Float32BufferAttribute(rayCoords, 3));
-          grp.add(
-            new THREE.LineSegments(
-              rayGeom,
-              new THREE.LineBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.75 })
-            )
+      } else if (isSelected && completedSteps.step1 && gcp.marks.length > 0) {
+        // Single-mark ray preview before a 2nd click triangulates the target
+        for (const mark of gcp.marks) {
+          const cam = images.find((i) => i.id === mark.imageId);
+          if (!cam) continue;
+          selectedRayCoords.push(
+            gcp.localX,
+            gcp.localY,
+            gcp.localZ,
+            cam.localX,
+            cam.localY,
+            cam.localZ
           );
         }
       }
     }
 
+    if (crossHairCoords.length > 0) {
+      const chGeom = new THREE.BufferGeometry();
+      chGeom.setAttribute('position', new THREE.Float32BufferAttribute(crossHairCoords, 3));
+      grp.add(
+        new THREE.LineSegments(
+          chGeom,
+          new THREE.LineBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.95 })
+        )
+      );
+    }
+
+    if (offsetLineCoords.length > 0) {
+      const offGeom = new THREE.BufferGeometry();
+      offGeom.setAttribute('position', new THREE.Float32BufferAttribute(offsetLineCoords, 3));
+      grp.add(
+        new THREE.LineSegments(
+          offGeom,
+          new THREE.LineBasicMaterial({ color: '#f43f5e', transparent: true, opacity: 0.95 })
+        )
+      );
+    }
+
+    if (otherRayCoords.length > 0) {
+      const otherRayGeom = new THREE.BufferGeometry();
+      otherRayGeom.setAttribute('position', new THREE.Float32BufferAttribute(otherRayCoords, 3));
+      grp.add(
+        new THREE.LineSegments(
+          otherRayGeom,
+          new THREE.LineBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.32 })
+        )
+      );
+    }
+
+    if (selectedRayCoords.length > 0) {
+      const selRayGeom = new THREE.BufferGeometry();
+      selRayGeom.setAttribute('position', new THREE.Float32BufferAttribute(selectedRayCoords, 3));
+      grp.add(
+        new THREE.LineSegments(
+          selRayGeom,
+          new THREE.LineBasicMaterial({ color: '#fbbf24', transparent: true, opacity: 0.78 })
+        )
+      );
+    }
+
+    // Ensure camera clip plane & orbit range comfortably include high-offset true survey GCPs
+    const neededMaxDist = Math.max(600, maxAbsExtent * 4.5);
+    const neededFar = Math.max(2500, maxAbsExtent * 12);
+    if (refs.controls.maxDistance < neededMaxDist || refs.camera.far < neededFar) {
+      refs.controls.maxDistance = Math.max(refs.controls.maxDistance, neededMaxDist);
+      refs.camera.far = Math.max(refs.camera.far, neededFar);
+      refs.camera.updateProjectionMatrix();
+    }
+
     refs.requestRender();
-  }, [gcps, images, selectedGcpId, completedSteps.step1]);
+  }, [
+    gcps,
+    images,
+    selectedGcpId,
+    completedSteps.step1,
+    terrain.widthM,
+    terrain.depthM,
+    terrain.tiePointCount,
+    terrain.tiePointPositions,
+    droneCamera,
+  ]);
 
   // 3D Contours
   useEffect(() => {
@@ -1664,9 +1966,9 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
         </div>
       )}
 
-      {/* Top-Left Compact CRS & Live Coordinate Readout */}
-      <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1">
-        <div className="inline-flex items-center gap-4 px-3 py-1.5 rounded-md bg-[#141a23]/95 border border-white/10 font-mono text-[11px] text-slate-300 tabular-nums">
+      {/* Top-Left Compact CRS & Live Coordinate Readout + GCP Orientation Legend */}
+      <div className="absolute top-3 left-3 z-10 flex flex-col gap-1.5 items-start">
+        <div className="pointer-events-none inline-flex items-center gap-4 px-3 py-1.5 rounded-md bg-[#141a23]/95 border border-white/10 font-mono text-[11px] text-slate-300 tabular-nums">
           <span className="text-amber-400">{activeCRS.epsg}</span>
           <span>
             E <strong className="text-slate-100">{hoverCrsReadout.easting.toFixed(2)}</strong>
@@ -1679,6 +1981,54 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
             {hoverCrsReadout.unitLabel}
           </span>
         </div>
+
+        {layers.gcps && gcps.length > 0 && (
+          <div className="inline-flex flex-wrap items-center gap-3 px-3 py-1.5 rounded-md bg-[#141a23]/95 border border-white/10 text-[11px] text-slate-300">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-sm bg-teal-400 shrink-0" />
+              True Survey GCP
+            </span>
+            {gcps.some((g) => g.marks.length >= 2) && (
+              <>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+                  Clicked Target
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-3 h-0.5 bg-rose-500 shrink-0" />
+                  3D Offset
+                </span>
+              </>
+            )}
+            {completedSteps.step1 &&
+              onReoptimizeBundle &&
+              gcps.some((g) => g.type !== 'checkpoint' && g.marks.length >= 2) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const summary = onReoptimizeBundle();
+                    setReoptBanner(
+                      typeof summary === 'string' && summary.length > 0
+                        ? summary
+                        : 'Sparse point cloud and cameras reoptimized to true survey GCPs.'
+                    );
+                    window.setTimeout(() => setReoptBanner(null), 6000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-teal-600 hover:bg-teal-500 text-white font-semibold transition-colors"
+                  title="Orient Step 1 sparse point cloud and cameras onto true survey GCP locations"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Reoptimize
+                </button>
+              )}
+          </div>
+        )}
+
+        {reoptBanner && (
+          <div className="px-3 py-1.5 rounded-md bg-teal-950/95 border border-teal-500/45 text-[11px] text-teal-200 max-w-md">
+            {reoptBanner}
+          </div>
+        )}
       </div>
 
       {/* Step Readiness Notice (when Step 1 or Step 2 hasn't been executed yet on a new project) */}
@@ -1687,12 +2037,16 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
           <div className="font-semibold text-amber-300 mb-0.5">
             {!completedSteps.step1
               ? 'Ready for Step 1 — Initial Processing'
-              : 'Step 1 Complete — Sparse Tie Points Ready'}
+              : terrain.reoptimizedWithGcps
+                ? 'Step 1 Reoptimized to True Survey GCPs'
+                : 'Step 1 Complete — Sparse Tie Points Ready'}
           </div>
           <p className="text-[11px] text-slate-400 leading-relaxed">
             {!completedSteps.step1
               ? 'Showing uncalibrated drone GPS camera positions. Select steps in the bottom Processing Bar and click Start.'
-              : 'Run Step 2 (Dense Point Cloud & 3D Mesh) in the bottom Processing Bar to reconstruct the full 3D surface and unlock volume measurements.'}
+              : terrain.reoptimizedWithGcps
+                ? 'Sparse point cloud and cameras are now oriented to your GCPs. Run Step 2 to generate the dense point cloud & mesh at survey elevation.'
+                : 'Mark GCP targets in the GCP / MTP tab and click Reoptimize to orient the sparse cloud to survey elevations, or run Step 2.'}
           </p>
         </div>
       )}
@@ -2187,6 +2541,47 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
               >
                 Top
               </button>
+              {gcps.length > 0 && (
+                <button
+                  onClick={() => {
+                    let minX = -terrain.widthM * 0.5;
+                    let maxX = terrain.widthM * 0.5;
+                    let minY = Math.min(0, terrain.minElevM);
+                    let maxY = Math.max(0, terrain.maxElevM);
+                    let minZ = -terrain.depthM * 0.5;
+                    let maxZ = terrain.depthM * 0.5;
+                    for (const im of images) {
+                      if (im.localY > maxY) maxY = im.localY;
+                      if (im.localY < minY) minY = im.localY;
+                    }
+                    for (const g of gcps) {
+                      minX = Math.min(minX, g.localX);
+                      maxX = Math.max(maxX, g.localX);
+                      minY = Math.min(minY, g.localY);
+                      maxY = Math.max(maxY, g.localY);
+                      minZ = Math.min(minZ, g.localZ);
+                      maxZ = Math.max(maxZ, g.localZ);
+                      if (g.computedLocalY !== undefined) {
+                        minY = Math.min(minY, g.computedLocalY);
+                        maxY = Math.max(maxY, g.computedLocalY);
+                      }
+                    }
+                    const cx = (minX + maxX) * 0.5;
+                    const cy = (minY + maxY) * 0.5;
+                    const cz = (minZ + maxZ) * 0.5;
+                    const span3D = Math.max(90, maxX - minX, maxY - minY, maxZ - minZ);
+                    sceneRefs.current?.flyTo(
+                      [cx + span3D * 0.85, cy + span3D * 0.55, cz + span3D * 0.88],
+                      [cx, cy, cz]
+                    );
+                  }}
+                  title="Frame both sparse cloud and true survey GCP elevations"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-teal-300 hover:text-white whitespace-nowrap shrink-0"
+                >
+                  <LocateFixed className="w-3.5 h-3.5" />
+                  Fit GCPs
+                </button>
+              )}
               <button
                 onClick={() => onUnitSystemChange(unitSystem === 'metric' ? 'us_ft' : 'metric')}
                 className="px-2 py-1 rounded text-xs font-mono text-slate-300 hover:text-white bg-[#0d1117] whitespace-nowrap shrink-0"

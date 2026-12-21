@@ -50,6 +50,7 @@ import {
   runStep1InitialSfM,
   runStep2DenseMVS,
   runStep3OrthomosaicAndDSM,
+  syncGcpsToTerrainDatum,
 } from './lib/photogrammetry/sfmEngine';
 import { triggerFileDownload } from './lib/exporters/orthoExporter';
 import { ProjectStartScreen } from './components/ProjectStartScreen';
@@ -605,7 +606,12 @@ export default function App() {
       baseElevationM: snapshot?.baseElevationM ?? 0,
       images: loadedImgs,
     });
-    const loadedGcps = snapshot?.gcps ?? [];
+    const loadedGcps = syncGcpsToTerrainDatum(
+      snapshot?.gcps ?? [],
+      loadedTerrain.originLat,
+      loadedTerrain.originLon,
+      loadedTerrain.baseElevationM
+    );
     const loadedMeasurements = snapshot?.measurements ?? [];
 
     setOpenError(null);
@@ -647,7 +653,12 @@ export default function App() {
         baseElevationM: parsed.baseElevationM ?? 0,
         images: loadedImgs,
       });
-      const loadedGcps: GroundControlPoint[] = Array.isArray(parsed.gcps) ? parsed.gcps : [];
+      const loadedGcps: GroundControlPoint[] = syncGcpsToTerrainDatum(
+        Array.isArray(parsed.gcps) ? parsed.gcps : [],
+        loadedTerrain.originLat,
+        loadedTerrain.originLon,
+        loadedTerrain.baseElevationM
+      );
       const loadedMeasurements: MeasurementItem[] = Array.isArray(parsed.measurements)
         ? parsed.measurements
         : [];
@@ -813,14 +824,16 @@ export default function App() {
         const keepPrev = prev.filter((im) => Boolean(im.previewUrl));
         const combined = [...keepPrev, ...parsedImages];
         if (!completedSteps.step2) {
-          setTerrain(
-            buildEmptyTerrainDataset({
-              name: projectName,
-              originLat: layout.originLat,
-              originLon: layout.originLon,
-              baseElevationM: layout.baseElevationM,
-              images: combined,
-            })
+          const nextT = buildEmptyTerrainDataset({
+            name: projectName,
+            originLat: layout.originLat,
+            originLon: layout.originLon,
+            baseElevationM: layout.baseElevationM,
+            images: combined,
+          });
+          setTerrain(nextT);
+          setGcps((prevGcps) =>
+            syncGcpsToTerrainDatum(prevGcps, nextT.originLat, nextT.originLon, nextT.baseElevationM)
           );
         }
         return combined;
@@ -828,11 +841,28 @@ export default function App() {
     }
   };
 
-  const handleReoptimizeBundle = () => {
+  const markedControlGcpCount = useMemo(
+    () => gcps.filter((g) => g.type !== 'checkpoint' && g.marks.length >= 2).length,
+    [gcps]
+  );
+
+  const handleReoptimizeBundle = (): string => {
     const res = reoptimizeBundleWithGcps(images, terrain, gcps, camera);
     setImages(res.images);
     setTerrain(res.terrain);
     setGcps(res.gcps);
+    setCamera(res.camera);
+
+    const scale = unitSystem === 'us_ft' ? METERS_TO_US_FT : 1;
+    const unit = unitSystem === 'us_ft' ? 'ft' : 'm';
+    const summary =
+      res.alignedGcpCount > 0
+        ? `Reoptimized to ${res.alignedGcpCount} GCP${res.alignedGcpCount === 1 ? '' : 's'} · ΔZ ${
+            res.verticalShiftM >= 0 ? '+' : ''
+          }${(res.verticalShiftM * scale).toFixed(2)} ${unit} · 3D RMS ${(res.rmsBeforeM * scale).toFixed(2)} → ${(res.rmsAfterM * scale).toFixed(3)} ${unit}`
+        : 'Mark at least 1 non-checkpoint GCP in 2+ images before running Reoptimize.';
+    setStatusDetail(summary);
+    return summary;
   };
 
   // Show Project Start Screen when no project is open yet
@@ -1201,6 +1231,8 @@ export default function App() {
               unitSystem={unitSystem}
               onUnitSystemChange={setUnitSystem}
               selectedGcpId={selectedGcpId}
+              camera={camera}
+              onReoptimizeBundle={handleReoptimizeBundle}
             />
           )}
 
@@ -1299,6 +1331,9 @@ export default function App() {
         onStopProcessing={() => {
           cancelProcessRef.current = true;
         }}
+        canReoptimize={completedSteps.step1 && markedControlGcpCount > 0}
+        markedGcpCount={markedControlGcpCount}
+        onReoptimize={handleReoptimizeBundle}
       />
 
       {/* New Project Wizard Modal (can also be triggered anytime from inside workspace) */}

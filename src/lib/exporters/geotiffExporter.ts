@@ -53,6 +53,24 @@ export function renderTransparentOrthomosaicCanvas(
   }
 ): HTMLCanvasElement {
   const transparentOutside = options?.transparentOutside ?? true;
+
+  // Fast path for high-res Step 3 RGB orthomosaic (avoids 67M-pixel JS loop & double copies!)
+  if (mode === 'rgb' && terrain.orthoRgba && terrain.orthoWidth && terrain.orthoHeight) {
+    const baseCanvas = renderOrthomosaicCanvas(terrain, 'rgb', width, height);
+    if (transparentOutside) {
+      return baseCanvas;
+    }
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = width;
+    outCanvas.height = height;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) return baseCanvas;
+    outCtx.fillStyle = options?.opaqueBackgroundHex || '#ffffff';
+    outCtx.fillRect(0, 0, width, height);
+    outCtx.drawImage(baseCanvas, 0, 0, width, height);
+    return outCanvas;
+  }
+
   const baseCanvas = renderOrthomosaicCanvas(terrain, mode, width, height);
   const ctx = baseCanvas.getContext('2d');
   if (!ctx) return baseCanvas;
@@ -73,9 +91,7 @@ export function renderTransparentOrthomosaicCanvas(
     }
   }
 
-  const hasTrueAlpha =
-    (mode === 'rgb' && Boolean(terrain.orthoRgba)) ||
-    Boolean(terrain.coverageMask && terrain.hasReconstructedSurface);
+  const hasTrueAlpha = Boolean(terrain.coverageMask && terrain.hasReconstructedSurface);
 
   for (let py = 0; py < height; py++) {
     const localZ = -terrain.depthM / 2 + (py / Math.max(1, height - 1)) * terrain.depthM;
@@ -127,15 +143,32 @@ export function exportOrthomosaicToGeoTIFF(
   mode: 'rgb' | 'dsm' | 'hillshade',
   siteCal?: LocalSiteCalibration,
   images?: DroneImage[],
-  width = 1280
+  requestedWidth?: number
 ): Blob {
-  const height = Math.round((width * terrain.depthM) / terrain.widthM);
-  const canvas = renderTransparentOrthomosaicCanvas(terrain, mode, width, height, {
-    transparentOutside: true,
-    images,
-  });
-  const ctx = canvas.getContext('2d');
-  const rgba = ctx ? ctx.getImageData(0, 0, width, height).data : new Uint8ClampedArray(width * height * 4);
+  const nativeW = terrain.orthoWidth ?? 2048;
+  const width = requestedWidth ?? nativeW;
+  const height =
+    terrain.orthoWidth && terrain.orthoHeight && width === terrain.orthoWidth
+      ? terrain.orthoHeight
+      : Math.max(256, Math.round((width * terrain.depthM) / Math.max(1, terrain.widthM)));
+
+  let rgba: Uint8ClampedArray;
+  if (
+    mode === 'rgb' &&
+    terrain.orthoRgba &&
+    terrain.orthoWidth === width &&
+    terrain.orthoHeight === height
+  ) {
+    // Zero-copy direct stream from native Step 3 high-res orthomosaic buffer!
+    rgba = terrain.orthoRgba;
+  } else {
+    const canvas = renderTransparentOrthomosaicCanvas(terrain, mode, width, height, {
+      transparentOutside: true,
+      images,
+    });
+    const ctx = canvas.getContext('2d');
+    rgba = ctx ? ctx.getImageData(0, 0, width, height).data : new Uint8ClampedArray(width * height * 4);
+  }
 
   // Compute top-left (NW) and bottom-right (SE) coordinates in active CRS
   const nwWgs = localToWGS84(
@@ -226,11 +259,12 @@ export function exportOrthomosaicToGeoTIFF(
   const pixelDataOffset = align8(geoAsciiOffset + asciiBytes.length);
 
   const stripByteCount = width * height * 4;
-  const totalBytes = pixelDataOffset + stripByteCount;
 
-  const buffer = new ArrayBuffer(totalBytes);
-  const view = new DataView(buffer);
-  const bytes = new Uint8Array(buffer);
+  // Allocate ONLY the tiny TIFF header + GeoTIFF IFD tags (~600 bytes) and stream pixel data directly
+  // into Blob parts (avoids duplicating 256MB+ buffers for 8192x8192 high-res orthomosaics!)
+  const headerBuffer = new ArrayBuffer(pixelDataOffset);
+  const view = new DataView(headerBuffer);
+  const bytes = new Uint8Array(headerBuffer);
 
   // TIFF Header (Little-Endian)
   view.setUint8(0, 0x49); // 'I'
@@ -305,10 +339,8 @@ export function exportOrthomosaicToGeoTIFF(
   // GeoAsciiParamsTag
   bytes.set(asciiBytes, geoAsciiOffset);
 
-  // RGBA Pixel Data
-  bytes.set(rgba, pixelDataOffset);
-
-  return new Blob([buffer], { type: 'image/tiff' });
+  const pixelView = new Uint8Array(rgba.buffer as ArrayBuffer, rgba.byteOffset, stripByteCount);
+  return new Blob([headerBuffer, pixelView], { type: 'image/tiff' });
 }
 
 /**
@@ -321,10 +353,14 @@ export async function exportOrthomosaicToJpgAndJgw(
   mode: 'rgb' | 'dsm' | 'hillshade',
   siteCal?: LocalSiteCalibration,
   images?: DroneImage[],
-  width = 1600,
-  jpegQuality = 0.92
+  requestedWidth?: number,
+  jpegQuality = 0.94
 ): Promise<{ jpgBlob: Blob; jgwText: string; width: number; height: number }> {
-  const height = Math.round((width * terrain.depthM) / terrain.widthM);
+  const width = requestedWidth ?? terrain.orthoWidth ?? 2400;
+  const height =
+    terrain.orthoWidth && terrain.orthoHeight && width === terrain.orthoWidth
+      ? terrain.orthoHeight
+      : Math.max(256, Math.round((width * terrain.depthM) / Math.max(1, terrain.widthM)));
   const canvas = renderTransparentOrthomosaicCanvas(terrain, mode, width, height, {
     transparentOutside: false,
     opaqueBackgroundHex: '#ffffff',

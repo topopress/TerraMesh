@@ -215,9 +215,8 @@ export function triangulateGcpFromMarks(
       Number.isFinite(px) &&
       Number.isFinite(py) &&
       Number.isFinite(pz) &&
-      py < minCamY - 3 &&
-      py > fallbackY - 150 &&
-      py < fallbackY + 150
+      py < minCamY - 1.5 &&
+      py > minCamY - 2500
     ) {
       return { localX: px, localY: py, localZ: pz };
     }
@@ -366,16 +365,21 @@ export function renderOrthomosaicCanvas(
 
   // Use the real Step 3 high-resolution orthorectified RGBA buffer directly for RGB mode!
   if (mode === 'rgb' && terrain.orthoRgba && terrain.orthoWidth && terrain.orthoHeight) {
+    const view = new Uint8ClampedArray(
+      terrain.orthoRgba.buffer as ArrayBuffer,
+      terrain.orthoRgba.byteOffset,
+      terrain.orthoRgba.byteLength
+    );
+    const srcImg = new ImageData(view, terrain.orthoWidth, terrain.orthoHeight);
+    if (width === terrain.orthoWidth && height === terrain.orthoHeight) {
+      ctx.putImageData(srcImg, 0, 0);
+      return canvas;
+    }
     const srcCanvas = document.createElement('canvas');
     srcCanvas.width = terrain.orthoWidth;
     srcCanvas.height = terrain.orthoHeight;
     const srcCtx = srcCanvas.getContext('2d');
     if (srcCtx) {
-      const srcImg = new ImageData(
-        new Uint8ClampedArray(terrain.orthoRgba),
-        terrain.orthoWidth,
-        terrain.orthoHeight
-      );
       srcCtx.putImageData(srcImg, 0, 0);
       ctx.clearRect(0, 0, width, height);
       ctx.imageSmoothingEnabled = true;

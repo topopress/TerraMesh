@@ -159,8 +159,12 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
         );
         const filename = `terramesh_orthomosaic_alpha_${activeCRS.epsg.replace(':', '_')}.tif`;
         triggerFileDownload(blob, filename);
+        const dimsLabel =
+          terrain.orthoWidth && terrain.orthoHeight
+            ? `${terrain.orthoWidth}×${terrain.orthoHeight}px `
+            : '';
         announce(
-          `Exported transparent RGBA GeoTIFF (${(blob.size / 1024 / 1024).toFixed(
+          `Exported ${dimsLabel}transparent RGBA GeoTIFF (${(blob.size / 1024 / 1024).toFixed(
             2
           )} MB) with embedded ${activeCRS.epsg} spatial reference tags.`
         );
@@ -173,7 +177,7 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
   const handleExportJpgJgw = async () => {
     setBusyExport('jpg');
     try {
-      const { jpgBlob, jgwText } = await exportOrthomosaicToJpgAndJgw(
+      const { jpgBlob, jgwText, width, height } = await exportOrthomosaicToJpgAndJgw(
         terrain,
         activeCRS,
         'rgb',
@@ -185,7 +189,7 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
         triggerFileDownload(new Blob([jgwText], { type: 'text/plain' }), 'terramesh_orthomosaic.jgw');
       }, 280);
       announce(
-        `Exported high-resolution orthomosaic JPG and matching JGW world file in ${activeCRS.epsg}.`
+        `Exported ${width}×${height}px orthomosaic JPG and matching JGW world file in ${activeCRS.epsg}.`
       );
     } finally {
       setBusyExport(null);
@@ -253,7 +257,11 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
               </div>
             </div>
             <span className="text-xs font-mono text-slate-400">
-              {completedSteps.step3 ? 'Step 3 Ready' : 'Requires Step 3'}
+              {completedSteps.step3
+                ? terrain.orthoWidth && terrain.orthoHeight
+                  ? `Step 3 Ready · ${terrain.orthoWidth}×${terrain.orthoHeight} px`
+                  : 'Step 3 Ready'
+                : 'Requires Step 3'}
             </span>
           </div>
 

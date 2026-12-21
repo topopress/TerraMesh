@@ -1,16 +1,20 @@
 import JSZip from 'jszip';
 import type { CRSDefinition, TerrainDataset } from '../../types/photogrammetry';
 import { localToWGS84 } from '../geospatial/crsDatabase';
-import { renderOrthomosaicCanvas } from '../geospatial/terrainEngine';
+import { isCellCovered, renderOrthomosaicCanvas } from '../geospatial/terrainEngine';
 
 /**
- * Exports the reconstructed 3D textured terrain mesh as an ESRI I3S 1.7 Scene Layer Package (.slpk).
+ * Exports the reconstructed 3D textured terrain mesh as a spec-compliant ESRI I3S 1.7
+ * IntegratedMesh Scene Layer Package (.slpk).
+ *
  * Uses uncompressed ZIP STORE mode as required by the ESRI SLPK specification for direct
- * ArcGIS Pro / ArcGIS Online ingestion, containing:
- *  - 3dSceneLayer.json (I3S IntegratedMesh metadata, spatial reference, material & geometry definitions)
- *  - nodepages/0.json (Bounding sphere OBB & mesh resource index)
- *  - nodes/root/geometries/0.bin (Binary I3S vertex positions, normals, and UV0 buffer)
- *  - nodes/root/textures/0_0.jpg (Embedded JPEG aerial orthomosaic texture)
+ * ingestion into ArcGIS Pro, ArcGIS Online, TerraSLPK, QGIS, and loaders.gl:
+ *  - 3dSceneLayer.json (I3S 1.7 IntegratedMesh metadata, WGS84 spatialReference, material & geometry schemas)
+ *  - nodepages/0.json (Root leaf node 0 with tight OBB/MBS referencing resource 0)
+ *  - nodes/0/3dNodeIndexDocument.json (I3S 1.6/1.7 compatibility node index)
+ *  - nodes/0/geometries/0.bin (Binary I3S PerAttributeArray: header[vertexCount, featureCount=0],
+ *      degree-relative WGS84 positions + CCW East-North-Up normals + uv0 + RGBA vertex colors)
+ *  - nodes/0/textures/0.jpg & nodes/0/textures/0_0.jpg (2048x2048 embedded orthomosaic JPEG texture)
  *  - metadata.json (SLPK archive descriptor)
  */
 export async function exportMeshToSLPK(
@@ -19,56 +23,211 @@ export async function exportMeshToSLPK(
 ): Promise<Blob> {
   const zip = new JSZip();
 
-  // Decimate terrain slightly to a clean ~96x80 triangulated mesh for responsive I3S geometry payload
-  const stepC = Math.max(1, Math.floor(terrain.gridCols / 96));
-  const stepR = Math.max(1, Math.floor(terrain.gridRows / 80));
+  // Preserve high geometric detail (up to 220x220 grid -> ~95k triangles)
+  const maxDim = 220;
+  const stepC = Math.max(1, Math.floor(terrain.gridCols / maxDim));
+  const stepR = Math.max(1, Math.floor(terrain.gridRows / maxDim));
   const cols = Math.floor((terrain.gridCols - 1) / stepC) + 1;
   const rows = Math.floor((terrain.gridRows - 1) / stepR) + 1;
 
-  const numQuads = (cols - 1) * (rows - 1);
+  interface MeshVert {
+    lon: number;
+    lat: number;
+    elevM: number;
+    lx: number;
+    ly: number;
+    lz: number;
+    u: number;
+    v: number;
+    r: number;
+    g: number;
+    b: number;
+    covered: boolean;
+  }
+
+  // Precompute grid vertices in WGS84 + local ENU and measure tight covered bounds
+  const gridVerts: MeshVert[] = new Array(rows * cols);
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minElevM = Infinity;
+  let maxElevM = -Infinity;
+  let minLx = Infinity;
+  let maxLx = -Infinity;
+  let minLz = Infinity;
+  let maxLz = -Infinity;
+  let anyCovered = false;
+
+  for (let rr = 0; rr < rows; rr++) {
+    const srcR = Math.min(terrain.gridRows - 1, rr * stepR);
+    const vf = srcR / Math.max(1, terrain.gridRows - 1);
+    const lz = -terrain.depthM / 2 + vf * terrain.depthM;
+
+    for (let rc = 0; rc < cols; rc++) {
+      const srcC = Math.min(terrain.gridCols - 1, rc * stepC);
+      const uf = srcC / Math.max(1, terrain.gridCols - 1);
+      const lx = -terrain.widthM / 2 + uf * terrain.widthM;
+
+      const srcIdx = srcR * terrain.gridCols + srcC;
+      const ly = terrain.elevations[srcIdx] || 0;
+      const covered = isCellCovered(terrain, lx, lz);
+      const wgs = localToWGS84(
+        lx,
+        ly,
+        lz,
+        terrain.originLat,
+        terrain.originLon,
+        terrain.baseElevationM
+      );
+
+      const cr = terrain.rgbColors[srcIdx * 3] ?? 160;
+      const cg = terrain.rgbColors[srcIdx * 3 + 1] ?? 160;
+      const cb = terrain.rgbColors[srcIdx * 3 + 2] ?? 160;
+
+      gridVerts[rr * cols + rc] = {
+        lon: wgs.lon,
+        lat: wgs.lat,
+        elevM: wgs.elevationM,
+        lx,
+        ly,
+        lz,
+        u: uf,
+        // I3S texture UV origin (0,0) is top-left of JPEG; row 0 is North (top of ortho canvas)
+        v: vf,
+        r: cr,
+        g: cg,
+        b: cb,
+        covered,
+      };
+
+      if (covered) {
+        anyCovered = true;
+        if (wgs.lon < minLon) minLon = wgs.lon;
+        if (wgs.lon > maxLon) maxLon = wgs.lon;
+        if (wgs.lat < minLat) minLat = wgs.lat;
+        if (wgs.lat > maxLat) maxLat = wgs.lat;
+        if (wgs.elevationM < minElevM) minElevM = wgs.elevationM;
+        if (wgs.elevationM > maxElevM) maxElevM = wgs.elevationM;
+        if (lx < minLx) minLx = lx;
+        if (lx > maxLx) maxLx = lx;
+        if (lz < minLz) minLz = lz;
+        if (lz > maxLz) maxLz = lz;
+      }
+    }
+  }
+
+  // Fallback if coverageMask was unset or empty
+  if (!anyCovered) {
+    for (let i = 0; i < gridVerts.length; i++) {
+      const gv = gridVerts[i];
+      gv.covered = true;
+      if (gv.lon < minLon) minLon = gv.lon;
+      if (gv.lon > maxLon) maxLon = gv.lon;
+      if (gv.lat < minLat) minLat = gv.lat;
+      if (gv.lat > maxLat) maxLat = gv.lat;
+      if (gv.elevM < minElevM) minElevM = gv.elevM;
+      if (gv.elevM > maxElevM) maxElevM = gv.elevM;
+      if (gv.lx < minLx) minLx = gv.lx;
+      if (gv.lx > maxLx) maxLx = gv.lx;
+      if (gv.lz < minLz) minLz = gv.lz;
+      if (gv.lz > maxLz) maxLz = gv.lz;
+    }
+  }
+
+  // Count covered quads so we only emit reconstructed terrain (no flat empty border skirt!)
+  const quadIndices: number[] = [];
+  for (let r = 0; r < rows - 1; r++) {
+    for (let c = 0; c < cols - 1; c++) {
+      const i00 = r * cols + c;
+      const i10 = i00 + 1;
+      const i01 = i00 + cols;
+      const i11 = i01 + 1;
+      if (
+        gridVerts[i00].covered &&
+        gridVerts[i10].covered &&
+        gridVerts[i01].covered &&
+        gridVerts[i11].covered
+      ) {
+        quadIndices.push(i00, i10, i01, i11);
+      }
+    }
+  }
+
+  // If sparse coverage left zero fully-covered quads, include quads with >= 2 covered corners
+  if (quadIndices.length === 0) {
+    for (let r = 0; r < rows - 1; r++) {
+      for (let c = 0; c < cols - 1; c++) {
+        const i00 = r * cols + c;
+        const i10 = i00 + 1;
+        const i01 = i00 + cols;
+        const i11 = i01 + 1;
+        const covCnt =
+          (gridVerts[i00].covered ? 1 : 0) +
+          (gridVerts[i10].covered ? 1 : 0) +
+          (gridVerts[i01].covered ? 1 : 0) +
+          (gridVerts[i11].covered ? 1 : 0);
+        if (covCnt >= 2) {
+          quadIndices.push(i00, i10, i01, i11);
+        }
+      }
+    }
+  }
+
+  const numQuads = quadIndices.length / 4;
   const numTris = numQuads * 2;
   const vertexCount = numTris * 3;
 
-  // I3S binary geometry header (8 bytes: vertexCount uint32, featureCount uint32)
-  // followed by positions (Float32 x3), normals (Float32 x3), uv0 (Float32 x2)
+  // Tight node OBB center in WGS84 [lon, lat, elevM] and halfSize in meters [halfX, halfY, halfZ]
+  const centerLon = (minLon + maxLon) * 0.5;
+  const centerLat = (minLat + maxLat) * 0.5;
+  const centerElevM = (minElevM + maxElevM) * 0.5;
+  const halfX = Math.max(1.0, (maxLx - minLx) * 0.5);
+  const halfY = Math.max(1.0, (maxLz - minLz) * 0.5);
+  const halfZ = Math.max(0.5, (maxElevM - minElevM) * 0.5);
+  const radius = Math.hypot(halfX, halfY, halfZ);
+
+  // I3S 1.7 IntegratedMesh PerAttributeArray binary geometry buffer:
+  // Header (8 bytes): vertexCount (UInt32), featureCount = 0 (UInt32)
+  // Attributes: position (Float32 x3), normal (Float32 x3), uv0 (Float32 x2), color (UInt8 x4)
   const headerBytes = 8;
   const posBytes = vertexCount * 12;
   const normBytes = vertexCount * 12;
   const uvBytes = vertexCount * 8;
-  const geomBuffer = new ArrayBuffer(headerBytes + posBytes + normBytes + uvBytes);
+  const colBytes = vertexCount * 4;
+  const geomBuffer = new ArrayBuffer(headerBytes + posBytes + normBytes + uvBytes + colBytes);
   const geomView = new DataView(geomBuffer);
   geomView.setUint32(0, vertexCount, true);
-  geomView.setUint32(4, 1, true); // 1 integrated mesh feature
+  geomView.setUint32(4, 0, true); // featureCount = 0 for IntegratedMesh (no per-feature id/faceRange block)
 
   const posArr = new Float32Array(geomBuffer, headerBytes, vertexCount * 3);
   const normArr = new Float32Array(geomBuffer, headerBytes + posBytes, vertexCount * 3);
   const uvArr = new Float32Array(geomBuffer, headerBytes + posBytes + normBytes, vertexCount * 2);
-
-  const getVertex = (rc: number, rr: number) => {
-    const srcC = Math.min(terrain.gridCols - 1, rc * stepC);
-    const srcR = Math.min(terrain.gridRows - 1, rr * stepR);
-    const u = srcC / (terrain.gridCols - 1);
-    const v = srcR / (terrain.gridRows - 1);
-    const x = -terrain.widthM / 2 + u * terrain.widthM;
-    const z = -terrain.depthM / 2 + v * terrain.depthM;
-    const y = terrain.elevations[srcR * terrain.gridCols + srcC];
-    // I3S uses X=East, Y=North (-z), Z=Up (y)
-    return { x, y: -z, z: y, u, v: 1 - v };
-  };
+  const colArr = new Uint8Array(
+    geomBuffer,
+    headerBytes + posBytes + normBytes + uvBytes,
+    vertexCount * 4
+  );
 
   let vIdx = 0;
-  const pushTri = (
-    a: { x: number; y: number; z: number; u: number; v: number },
-    b: { x: number; y: number; z: number; u: number; v: number },
-    c: { x: number; y: number; z: number; u: number; v: number }
-  ) => {
-    // Compute face normal
-    const ux = b.x - a.x,
-      uy = b.y - a.y,
-      uz = b.z - a.z;
-    const vx = c.x - a.x,
-      vy = c.y - a.y,
-      vz = c.z - a.z;
+  const pushTri = (a: MeshVert, b: MeshVert, c: MeshVert) => {
+    // Compute metric East-North-Up face normal so slopes light accurately (X=East, Y=North=-lz, Z=Up=ly)
+    const ax = a.lx,
+      ay = -a.lz,
+      az = a.ly;
+    const bx = b.lx,
+      by = -b.lz,
+      bz = b.ly;
+    const cx = c.lx,
+      cy = -c.lz,
+      cz = c.ly;
+
+    const ux = bx - ax,
+      uy = by - ay,
+      uz = bz - az;
+    const vx = cx - ax,
+      vy = cy - ay,
+      vz = cz - az;
     let nx = uy * vz - uz * vy;
     let ny = uz * vx - ux * vz;
     let nz = ux * vy - uy * vx;
@@ -77,59 +236,75 @@ export async function exportMeshToSLPK(
     ny /= len;
     nz /= len;
 
+    // Guarantee upward-facing normal (+Z)
+    if (nz < 0) {
+      nx = -nx;
+      ny = -ny;
+      nz = -nz;
+    }
+
     const verts = [a, b, c];
-    for (const p of verts) {
-      posArr[vIdx * 3] = p.x;
-      posArr[vIdx * 3 + 1] = p.y;
-      posArr[vIdx * 3 + 2] = p.z;
+    for (let k = 0; k < 3; k++) {
+      const p = verts[k];
+      const o3 = vIdx * 3;
+      const o2 = vIdx * 2;
+      const o4 = vIdx * 4;
 
-      normArr[vIdx * 3] = nx;
-      normArr[vIdx * 3 + 1] = ny;
-      normArr[vIdx * 3 + 2] = nz;
+      // I3S 1.7 WGS84 (wkid 4326): vertex positions are relative to node OBB center:
+      // X = delta longitude (deg), Y = delta latitude (deg), Z = delta elevation (meters)
+      posArr[o3] = p.lon - centerLon;
+      posArr[o3 + 1] = p.lat - centerLat;
+      posArr[o3 + 2] = p.elevM - centerElevM;
 
-      uvArr[vIdx * 2] = p.u;
-      uvArr[vIdx * 2 + 1] = p.v;
+      normArr[o3] = nx;
+      normArr[o3 + 1] = ny;
+      normArr[o3 + 2] = nz;
+
+      uvArr[o2] = p.u;
+      uvArr[o2 + 1] = p.v;
+
+      colArr[o4] = p.r;
+      colArr[o4 + 1] = p.g;
+      colArr[o4 + 2] = p.b;
+      colArr[o4 + 3] = 255;
+
       vIdx++;
     }
   };
 
-  for (let r = 0; r < rows - 1; r++) {
-    for (let c = 0; c < cols - 1; c++) {
-      const p00 = getVertex(c, r);
-      const p10 = getVertex(c + 1, r);
-      const p01 = getVertex(c, r + 1);
-      const p11 = getVertex(c + 1, r + 1);
-      pushTri(p00, p10, p11);
-      pushTri(p00, p11, p01);
-    }
+  // Emit counterclockwise (CCW) upward-facing triangles:
+  // p00=(West,North), p10=(East,North), p01=(West,South), p11=(East,South)
+  // Tri 1: p00 -> p01 -> p11 (+Z normal), Tri 2: p00 -> p11 -> p10 (+Z normal)
+  for (let q = 0; q < quadIndices.length; q += 4) {
+    const p00 = gridVerts[quadIndices[q]];
+    const p10 = gridVerts[quadIndices[q + 1]];
+    const p01 = gridVerts[quadIndices[q + 2]];
+    const p11 = gridVerts[quadIndices[q + 3]];
+    pushTri(p00, p01, p11);
+    pushTri(p00, p11, p10);
   }
 
-  // Generate embedded JPEG texture from orthomosaic
-  const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', 1024, 1024);
-  const texBlob: Blob = await new Promise((resolve) =>
-    orthoCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.9)
-  );
-  const texBytes = await texBlob.arrayBuffer();
-
-  const sw = localToWGS84(
-    -terrain.widthM / 2,
-    terrain.minElevM,
-    terrain.depthM / 2,
-    terrain.originLat,
-    terrain.originLon,
-    terrain.baseElevationM
-  );
-  const ne = localToWGS84(
-    terrain.widthM / 2,
-    terrain.maxElevM,
-    -terrain.depthM / 2,
-    terrain.originLat,
-    terrain.originLon,
-    terrain.baseElevationM
-  );
+  // Generate crisp 4096x4096 (or 2048x2048) JPEG texture from true orthomosaic / projected RGB (graceful fallback in headless Node)
+  let texBytes: ArrayBuffer;
+  if (typeof document !== 'undefined') {
+    const texDim = (terrain.orthoWidth ?? 0) > 2048 || (terrain.orthoHeight ?? 0) > 2048 ? 4096 : 2048;
+    const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', texDim, texDim);
+    const texBlob: Blob = await new Promise((resolve) =>
+      orthoCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.94)
+    );
+    texBytes = await texBlob.arrayBuffer();
+  } else {
+    texBytes = new ArrayBuffer(0);
+  }
 
   const wkid = parseInt(crs.epsg.replace(/\D/g, ''), 10) || 4326;
-  const radius = Math.hypot(terrain.widthM / 2, terrain.depthM / 2, (terrain.maxElevM - terrain.minElevM) / 2);
+
+  const nodeObb = {
+    center: [centerLon, centerLat, centerElevM],
+    halfSize: [halfX, halfY, halfZ],
+    quaternion: [0, 0, 0, 1],
+  };
+  const nodeMbs = [centerLon, centerLat, centerElevM, radius];
 
   const sceneLayerJson = {
     id: 0,
@@ -137,10 +312,12 @@ export async function exportMeshToSLPK(
     name: terrain.name,
     alias: terrain.name,
     layerType: 'IntegratedMesh',
+    capabilities: ['View', 'Query'],
     spatialReference: {
       wkid: 4326,
       latestWkid: 4326,
       vcsWkid: 5773,
+      latestVcsWkid: 5773,
       sourceProjectWkid: wkid,
       sourceProjectCRS: crs.name,
     },
@@ -150,20 +327,20 @@ export async function exportMeshToSLPK(
       heightUnit: 'meter',
     },
     fullExtent: {
-      xmin: sw.lon,
-      ymin: sw.lat,
-      xmax: ne.lon,
-      ymax: ne.lat,
-      zmin: sw.elevationM,
-      zmax: ne.elevationM,
+      xmin: minLon,
+      ymin: minLat,
+      xmax: maxLon,
+      ymax: maxLat,
+      zmin: minElevM,
+      zmax: maxElevM,
       spatialReference: { wkid: 4326 },
     },
     store: {
       id: 'terramesh-i3s-store',
       profile: 'meshpyramids',
       version: '1.7',
-      rootNode: './nodes/root',
-      extent: [sw.lon, sw.lat, ne.lon, ne.lat],
+      rootNode: './nodes/0',
+      extent: [minLon, minLat, maxLon, maxLat],
       indexCRS: 'http://www.opengis.net/def/crs/EPSG/0/4326',
       vertexCRS: 'http://www.opengis.net/def/crs/EPSG/0/4326',
       normalReferenceFrame: 'east-north-up',
@@ -174,12 +351,15 @@ export async function exportMeshToSLPK(
           { property: 'featureCount', type: 'UInt32' },
         ],
         topology: 'PerAttributeArray',
-        ordering: ['position', 'normal', 'uv0'],
+        ordering: ['position', 'normal', 'uv0', 'color'],
         vertexAttributes: {
           position: { valueType: 'Float32', valuesPerElement: 3 },
           normal: { valueType: 'Float32', valuesPerElement: 3 },
           uv0: { valueType: 'Float32', valuesPerElement: 2 },
+          color: { valueType: 'UInt8', valuesPerElement: 4 },
         },
+        featureAttributeOrder: [],
+        featureAttributes: {},
       },
     },
     nodePages: {
@@ -194,7 +374,7 @@ export async function exportMeshToSLPK(
           metallicFactor: 0.0,
           roughnessFactor: 0.92,
         },
-        doubleSided: false,
+        doubleSided: true,
       },
     ],
     textureSetDefinitions: [
@@ -211,6 +391,7 @@ export async function exportMeshToSLPK(
             position: { type: 'Float32', component: 3 },
             normal: { type: 'Float32', component: 3 },
             uv0: { type: 'Float32', component: 2 },
+            color: { type: 'UInt8', component: 4 },
           },
         ],
       },
@@ -221,27 +402,25 @@ export async function exportMeshToSLPK(
     nodes: [
       {
         index: 0,
-        obb: {
-          center: [
-            terrain.originLon,
-            terrain.originLat,
-            terrain.baseElevationM + (terrain.minElevM + terrain.maxElevM) * 0.5,
-          ],
-          halfSize: [terrain.widthM / 2, terrain.depthM / 2, (terrain.maxElevM - terrain.minElevM) / 2],
-          quaternion: [0, 0, 0, 1],
-        },
-        mbs: [
-          terrain.originLon,
-          terrain.originLat,
-          terrain.baseElevationM + (terrain.minElevM + terrain.maxElevM) * 0.5,
-          radius,
-        ],
+        obb: nodeObb,
+        mbs: nodeMbs,
         mesh: {
           material: { definition: 0, resource: 0 },
           geometry: { definition: 0, resource: 0, vertexCount },
         },
       },
     ],
+  };
+
+  // Compatibility 3dNodeIndexDocument for viewers that inspect nodes/0 directly
+  const node0IndexDoc = {
+    id: '0',
+    level: 0,
+    obb: nodeObb,
+    mbs: nodeMbs,
+    lodSelection: [{ metricType: 'maxScreenThresholdSQ', maxError: 0 }],
+    geometryData: [{ href: './geometries/0' }],
+    textureData: [{ href: './textures/0' }],
   };
 
   const slpkMetadata = {
@@ -259,8 +438,10 @@ export async function exportMeshToSLPK(
   zip.file('3dSceneLayer.json', JSON.stringify(sceneLayerJson, null, 2));
   zip.file('metadata.json', JSON.stringify(slpkMetadata, null, 2));
   zip.file('nodepages/0.json', JSON.stringify(nodePage0, null, 2));
-  zip.file('nodes/root/geometries/0.bin', geomBuffer);
-  zip.file('nodes/root/textures/0_0.jpg', texBytes);
+  zip.file('nodes/0/3dNodeIndexDocument.json', JSON.stringify(node0IndexDoc, null, 2));
+  zip.file('nodes/0/geometries/0.bin', geomBuffer);
+  zip.file('nodes/0/textures/0.jpg', texBytes);
+  zip.file('nodes/0/textures/0_0.jpg', texBytes);
 
   // ESRI SLPK spec requires uncompressed STORE entries inside the archive
   return zip.generateAsync({

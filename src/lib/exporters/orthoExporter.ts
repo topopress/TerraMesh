@@ -23,8 +23,11 @@ export async function exportOrthomosaicAndWorldFile(
   mode: 'rgb' | 'dsm' | 'hillshade',
   siteCal?: LocalSiteCalibration
 ): Promise<{ pngBlob: Blob; pgwText: string; width: number; height: number }> {
-  const width = 1600;
-  const height = Math.round((width * terrain.depthM) / terrain.widthM);
+  const width = terrain.orthoWidth ?? 2400;
+  const height =
+    terrain.orthoWidth && terrain.orthoHeight
+      ? terrain.orthoHeight
+      : Math.max(256, Math.round((width * terrain.depthM) / Math.max(1, terrain.widthM)));
   const canvas = renderOrthomosaicCanvas(terrain, mode, width, height);
 
   const pngBlob: Blob = await new Promise((resolve) =>
