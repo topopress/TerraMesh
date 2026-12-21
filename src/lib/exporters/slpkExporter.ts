@@ -17,18 +17,87 @@ import { isCellCovered, renderOrthomosaicCanvas } from '../geospatial/terrainEng
  *  - nodes/0/textures/0.jpg & nodes/0/textures/0_0.jpg (2048x2048 embedded orthomosaic JPEG texture)
  *  - metadata.json (SLPK archive descriptor)
  */
+export type SlpkLodLevel = 'ultra' | 'high' | 'medium' | 'low';
+
+export interface SlpkLodPreset {
+  id: SlpkLodLevel;
+  label: string;
+  shortLabel: string;
+  subtitle: string;
+  maxGridDim: number;
+  textureDim: number;
+  jpegQuality: number;
+}
+
+export const SLPK_LOD_PRESETS: SlpkLodPreset[] = [
+  {
+    id: 'ultra',
+    label: 'LoD 4 — Ultra Detail',
+    shortLabel: 'Ultra',
+    subtitle: 'Best for small sites & rock detail (full mesh + 4K texture)',
+    maxGridDim: 640,
+    textureDim: 4096,
+    jpegQuality: 0.95,
+  },
+  {
+    id: 'high',
+    label: 'LoD 3 — High Detail',
+    shortLabel: 'High',
+    subtitle: 'Detailed mesh for standard sites (4K texture)',
+    maxGridDim: 384,
+    textureDim: 4096,
+    jpegQuality: 0.92,
+  },
+  {
+    id: 'medium',
+    label: 'LoD 2 — Medium Balanced',
+    shortLabel: 'Medium',
+    subtitle: 'Balanced file size for larger projects (2K texture)',
+    maxGridDim: 224,
+    textureDim: 2048,
+    jpegQuality: 0.88,
+  },
+  {
+    id: 'low',
+    label: 'LoD 1 — Low / Compact',
+    shortLabel: 'Low',
+    subtitle: 'Smallest file size for very large sites (1K texture)',
+    maxGridDim: 128,
+    textureDim: 1024,
+    jpegQuality: 0.82,
+  },
+];
+
+export function estimateSlpkLodStats(
+  terrain: TerrainDataset,
+  lod: SlpkLodLevel
+): { cols: number; rows: number; approxTris: number; textureDim: number } {
+  const preset = SLPK_LOD_PRESETS.find((p) => p.id === lod) ?? SLPK_LOD_PRESETS[1];
+  const srcCols = Math.max(2, terrain.gridCols);
+  const srcRows = Math.max(2, terrain.gridRows);
+  const scale = Math.min(1, preset.maxGridDim / Math.max(srcCols, srcRows));
+  const cols = Math.max(2, Math.round(srcCols * scale));
+  const rows = Math.max(2, Math.round(srcRows * scale));
+  return {
+    cols,
+    rows,
+    approxTris: (cols - 1) * (rows - 1) * 2,
+    textureDim: preset.textureDim,
+  };
+}
+
 export async function exportMeshToSLPK(
   terrain: TerrainDataset,
-  crs: CRSDefinition
+  crs: CRSDefinition,
+  lodLevel: SlpkLodLevel = 'high'
 ): Promise<Blob> {
   const zip = new JSZip();
+  const preset = SLPK_LOD_PRESETS.find((p) => p.id === lodLevel) ?? SLPK_LOD_PRESETS[1];
 
-  // Preserve high geometric detail (up to 220x220 grid -> ~95k triangles)
-  const maxDim = 220;
-  const stepC = Math.max(1, Math.floor(terrain.gridCols / maxDim));
-  const stepR = Math.max(1, Math.floor(terrain.gridRows / maxDim));
-  const cols = Math.floor((terrain.gridCols - 1) / stepC) + 1;
-  const rows = Math.floor((terrain.gridRows - 1) / stepR) + 1;
+  // Resample reconstructed mesh cleanly to the chosen LoD grid density (never upsampling beyond native mesh)
+  const scale = Math.min(1, preset.maxGridDim / Math.max(2, terrain.gridCols, terrain.gridRows));
+  const cols = Math.max(2, Math.round(terrain.gridCols * scale));
+  const rows = Math.max(2, Math.round(terrain.gridRows * scale));
 
   interface MeshVert {
     lon: number;
@@ -60,13 +129,13 @@ export async function exportMeshToSLPK(
   let anyCovered = false;
 
   for (let rr = 0; rr < rows; rr++) {
-    const srcR = Math.min(terrain.gridRows - 1, rr * stepR);
-    const vf = srcR / Math.max(1, terrain.gridRows - 1);
+    const vf = rr / Math.max(1, rows - 1);
+    const srcR = Math.min(terrain.gridRows - 1, Math.round(vf * (terrain.gridRows - 1)));
     const lz = -terrain.depthM / 2 + vf * terrain.depthM;
 
     for (let rc = 0; rc < cols; rc++) {
-      const srcC = Math.min(terrain.gridCols - 1, rc * stepC);
-      const uf = srcC / Math.max(1, terrain.gridCols - 1);
+      const uf = rc / Math.max(1, cols - 1);
+      const srcC = Math.min(terrain.gridCols - 1, Math.round(uf * (terrain.gridCols - 1)));
       const lx = -terrain.widthM / 2 + uf * terrain.widthM;
 
       const srcIdx = srcR * terrain.gridCols + srcC;
@@ -284,13 +353,13 @@ export async function exportMeshToSLPK(
     pushTri(p00, p11, p10);
   }
 
-  // Generate crisp 4096x4096 (or 2048x2048) JPEG texture from true orthomosaic / projected RGB (graceful fallback in headless Node)
+  // Generate JPEG texture matched to the selected LoD preset (graceful fallback in headless Node)
   let texBytes: ArrayBuffer;
   if (typeof document !== 'undefined') {
-    const texDim = (terrain.orthoWidth ?? 0) > 2048 || (terrain.orthoHeight ?? 0) > 2048 ? 4096 : 2048;
+    const texDim = preset.textureDim;
     const orthoCanvas = renderOrthomosaicCanvas(terrain, 'rgb', texDim, texDim);
     const texBlob: Blob = await new Promise((resolve) =>
-      orthoCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', 0.94)
+      orthoCanvas.toBlob((b) => resolve(b || new Blob()), 'image/jpeg', preset.jpegQuality)
     );
     texBytes = await texBlob.arrayBuffer();
   } else {
@@ -429,6 +498,9 @@ export async function exportMeshToSLPK(
     archiveCompressionType: 'STORE',
     generator: 'TerraMesh Photogrammetry Workstation',
     generatedAt: new Date().toISOString(),
+    lodLevel: preset.id,
+    lodLabel: preset.label,
+    textureResolutionPx: preset.textureDim,
     nodeCount: 1,
     triangleCount: numTris,
     vertexCount,

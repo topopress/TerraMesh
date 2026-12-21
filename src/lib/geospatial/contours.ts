@@ -26,12 +26,12 @@ export function generateContours(
 
   const isFeet = unitSystem === 'us_ft';
   const intervalM = Math.max(0.05, settings.intervalM);
-  const resolution = Math.max(0.25, Math.min(25, settings.resolutionM));
+  const resolution = Math.max(0.12, Math.min(25, settings.resolutionM));
   const majorEvery = Math.max(1, Math.round(settings.majorIndexEvery));
   const baseElevM = settings.baseElevationM ?? 0;
 
-  const cols = Math.max(8, Math.min(260, Math.round(terrain.widthM / resolution) + 1));
-  const rows = Math.max(8, Math.min(260, Math.round(terrain.depthM / resolution) + 1));
+  const cols = Math.max(8, Math.min(520, Math.round(terrain.widthM / resolution) + 1));
+  const rows = Math.max(8, Math.min(520, Math.round(terrain.depthM / resolution) + 1));
 
   const grid = new Float32Array(cols * rows);
   const valid = new Uint8Array(cols * rows);

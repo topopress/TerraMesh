@@ -1,15 +1,11 @@
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import {
   Box,
   CheckCircle2,
-  Cpu,
   Download,
   FileCode2,
-  GitBranch,
-  ImagePlus,
   Layers,
   Mountain,
-  Terminal,
 } from 'lucide-react';
 import type {
   CameraIntrinsics,
@@ -27,7 +23,12 @@ import type {
 } from '../types/photogrammetry';
 import { METERS_TO_US_FT } from '../lib/geospatial/crsDatabase';
 import { exportPointCloudToLAS } from '../lib/exporters/lasExporter';
-import { exportMeshToSLPK } from '../lib/exporters/slpkExporter';
+import {
+  estimateSlpkLodStats,
+  exportMeshToSLPK,
+  SLPK_LOD_PRESETS,
+  type SlpkLodLevel,
+} from '../lib/exporters/slpkExporter';
 import { exportContoursToDXF } from '../lib/exporters/dxfExporter';
 import {
   exportOrthomosaicToGeoTIFF,
@@ -49,7 +50,7 @@ interface ExportAndBuildViewProps {
   unitSystem: UnitSystem;
   gpuInfo: GPUInfo;
   completedSteps: StepCompletion;
-  onUploadDroneFiles: (files: FileList) => void;
+  onUploadDroneFiles?: (files: FileList) => void;
 }
 
 export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
@@ -66,11 +67,10 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
   unitSystem,
   gpuInfo,
   completedSteps,
-  onUploadDroneFiles,
 }) => {
   const [busyExport, setBusyExport] = useState<string | null>(null);
   const [lastExportMsg, setLastExportMsg] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [slpkLod, setSlpkLod] = useState<SlpkLodLevel>('high');
 
   const announce = (msg: string) => {
     setLastExportMsg(msg);
@@ -108,13 +108,16 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
   const handleExportSLPK = async () => {
     setBusyExport('slpk');
     try {
-      const blob = await exportMeshToSLPK(terrain, activeCRS);
-      const filename = `terramesh_3d_mesh.slpk`;
+      const preset = SLPK_LOD_PRESETS.find((p) => p.id === slpkLod) ?? SLPK_LOD_PRESETS[1];
+      const blob = await exportMeshToSLPK(terrain, activeCRS, slpkLod);
+      const filename = `terramesh_3d_mesh_${slpkLod}.slpk`;
       triggerFileDownload(blob, filename);
       announce(
-        `Exported ESRI I3S 1.7 Scene Layer Package ${filename} (${(blob.size / 1024 / 1024).toFixed(
-          2
-        )} MB).`
+        `Exported ${preset.label} ESRI I3S 1.7 Scene Layer Package ${filename} (${(
+          blob.size /
+          1024 /
+          1024
+        ).toFixed(2)} MB).`
       );
     } finally {
       setBusyExport(null);
@@ -208,7 +211,8 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
       rollingShutterCompensation: rollingShutter,
       imagery: {
         totalImages: images.length,
-        calibratedImages: images.filter((i) => i.calibrated).length,
+        enabledImages: images.filter((i) => i.enabled !== false).length,
+        calibratedImages: images.filter((i) => i.enabled !== false && i.calibrated).length,
         gsdCmPerPx: terrain.gsdCmPx,
       },
       groundControlPoints: gcps.map((g) => ({
@@ -231,6 +235,8 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
   const resUnitVal = Number(toUnit(contourSettings.resolutionM).toFixed(2));
   const baseUnitVal = Number(toUnit(contourSettings.baseElevationM ?? 0).toFixed(2));
   const intervalPresets = isFeet ? [0.5, 1, 2, 5, 10] : [0.25, 0.5, 1, 2, 5];
+  const selectedSlpkPreset =
+    SLPK_LOD_PRESETS.find((p) => p.id === slpkLod) ?? SLPK_LOD_PRESETS[1];
 
   return (
     <div className="w-full h-full overflow-y-auto bg-[#0d1117] p-6">
@@ -378,8 +384,8 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
               </label>
               <input
                 type="number"
-                step={isFeet ? '1' : '0.5'}
-                min={isFeet ? '1' : '0.25'}
+                step={isFeet ? '0.25' : '0.1'}
+                min={isFeet ? '0.25' : '0.12'}
                 max={isFeet ? '60' : '20'}
                 value={resUnitVal}
                 onChange={(e) => {
@@ -387,7 +393,7 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
                   if (Number.isFinite(v) && v > 0) {
                     onChangeContourSettings({
                       ...contourSettings,
-                      resolutionM: fromUnit(Math.max(isFeet ? 0.5 : 0.25, v)),
+                      resolutionM: fromUnit(Math.max(isFeet ? 0.25 : 0.12, v)),
                     });
                   }
                 }}
@@ -473,10 +479,10 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
           </div>
         </div>
 
-        {/* Section 3: Step 2 Deliverables — SLPK 3D Mesh & LAS Point Cloud */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
-            <div className="space-y-2">
+        {/* Section 3: Step 2 Deliverables — SLPK 3D Mesh (with 4 LoD levels) & LAS Point Cloud */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7 rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-3">
               <div className="flex items-center justify-between text-xs font-mono">
                 <span className="inline-flex items-center gap-1.5 text-teal-400">
                   <Box className="w-4 h-4" />
@@ -486,22 +492,72 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
                   {completedSteps.step2 ? 'Step 2 Ready' : 'Requires Step 2'}
                 </span>
               </div>
-              <h3 className="text-sm font-semibold text-slate-100">3D Textured Mesh Package</h3>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                Uncompressed STORE-mode Scene Layer Package containing binary triangle geometry, surface normals, UV0 coordinates, and embedded aerial orthotexture for ArcGIS Pro.
-              </p>
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">3D Textured Mesh Package</h3>
+                <p className="text-xs text-slate-400 leading-relaxed mt-1">
+                  Select a Level of Detail (LoD) to balance crisp rock/terrain detail for smaller sites against compact file size for large surveys.
+                </p>
+              </div>
+
+              {/* 4 LoD Levels Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {SLPK_LOD_PRESETS.map((preset) => {
+                  const active = slpkLod === preset.id;
+                  const stats = estimateSlpkLodStats(terrain, preset.id);
+                  const trisLabel =
+                    stats.approxTris >= 1000
+                      ? `~${Math.round(stats.approxTris / 1000)}k tris`
+                      : `~${stats.approxTris} tris`;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => setSlpkLod(preset.id)}
+                      className={`text-left p-2.5 rounded-md border transition-colors ${
+                        active
+                          ? 'border-teal-400 bg-teal-500/12'
+                          : 'border-white/10 bg-[#0d1117] hover:border-white/25'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`text-xs font-semibold ${
+                            active ? 'text-teal-200' : 'text-slate-200'
+                          }`}
+                        >
+                          {preset.label}
+                        </span>
+                        <span className="text-[10px] font-mono text-amber-300 tabular-nums shrink-0">
+                          {preset.textureDim}px
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                        {preset.subtitle}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 mt-1 tabular-nums">
+                        {completedSteps.step2
+                          ? `${stats.cols}×${stats.rows} grid · ${trisLabel}`
+                          : `Up to ${preset.maxGridDim}×${preset.maxGridDim} grid`}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
+
             <button
               onClick={handleExportSLPK}
               disabled={!completedSteps.step2 || busyExport !== null}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a374a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold transition-colors"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-teal-600 hover:bg-teal-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
-              {busyExport === 'slpk' ? 'Packaging SLPK...' : 'Export 3D Mesh (.slpk)'}
+              {busyExport === 'slpk'
+                ? `Packaging ${selectedSlpkPreset.shortLabel} SLPK...`
+                : `Export 3D Mesh (.slpk) — ${selectedSlpkPreset.shortLabel} Detail`}
             </button>
           </div>
 
-          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
+          <div className="lg:col-span-5 rounded-lg border border-white/10 bg-[#141a23] p-5 flex flex-col justify-between gap-4">
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs font-mono">
                 <span className="inline-flex items-center gap-1.5 text-amber-400">
@@ -521,68 +577,11 @@ export const ExportAndBuildView: React.FC<ExportAndBuildViewProps> = ({
             <button
               onClick={handleExportLAS}
               disabled={!completedSteps.step2 || busyExport !== null}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a374a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold transition-colors"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-[#1f2937] hover:bg-[#2a374a] disabled:opacity-40 disabled:cursor-not-allowed text-slate-100 text-xs font-semibold transition-colors"
             >
               <Download className="w-3.5 h-3.5" />
               {busyExport === 'las' ? 'Writing LAS...' : 'Export Point Cloud (.las)'}
             </button>
-          </div>
-        </div>
-
-        {/* Section 4: Add Additional Imagery & Windows EXE Build Info */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ImagePlus className="w-4 h-4 text-amber-400" />
-                <h3 className="text-sm font-semibold text-slate-100">Project Drone Imagery</h3>
-              </div>
-              <span className="text-xs font-mono text-slate-400 tabular-nums">
-                {images.length} images
-              </span>
-            </div>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png"
-              multiple
-              onChange={(e) => {
-                if (e.target.files && e.target.files.length > 0) {
-                  onUploadDroneFiles(e.target.files);
-                  announce(`Added ${e.target.files.length} drone images with EXIF GPS metadata.`);
-                  e.target.value = '';
-                }
-              }}
-              className="hidden"
-            />
-            <button
-              onClick={() => fileInputRef.current?.click()}
-              className="w-full py-4 border border-dashed border-white/20 hover:border-amber-500/60 rounded-lg bg-[#0d1117] text-xs text-slate-300 hover:text-white transition-colors"
-            >
-              Add More Drone JPEGs / PNGs to Project
-            </button>
-            <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
-              <Cpu className="w-3.5 h-3.5 text-teal-400 shrink-0" />
-              <span className="truncate">
-                GPU Compute: {gpuInfo.backend} · {gpuInfo.rendererName}
-              </span>
-            </div>
-          </div>
-
-          <div className="rounded-lg border border-white/10 bg-[#141a23] p-5 space-y-3">
-            <div className="flex items-center gap-2">
-              <GitBranch className="w-4 h-4 text-teal-400" />
-              <h3 className="text-sm font-semibold text-slate-100">
-                Windows Desktop EXE &amp; GitHub Actions
-              </h3>
-            </div>
-            <div className="p-3 rounded bg-[#0d1117] border border-white/8 font-mono text-[11px] text-slate-300 space-y-1">
-              <div className="flex items-center gap-1.5 text-teal-400">
-                <Terminal className="w-3.5 h-3.5" />
-                <span>.github/workflows/build-windows.yml</span>
-              </div>
-              <div>Sync to GitHub to automatically compile TerraMesh Windows x64 NSIS &amp; Portable .exe.</div>
-            </div>
           </div>
         </div>
       </div>

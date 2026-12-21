@@ -1,5 +1,6 @@
-const { app, BrowserWindow, shell } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, dialog } = require('electron');
 const path = require('path');
+const fs = require('fs');
 
 // Enable full GPU acceleration (WebGPU + Hardware WebGL2 rasterization) on Windows desktops
 app.commandLine.appendSwitch('enable-gpu-rasterization');
@@ -12,14 +13,210 @@ app.commandLine.appendSwitch('js-flags', '--max-old-space-size=16384');
 let splashWindow = null;
 let mainWindow = null;
 
+function getDefaultProjectsDirPath() {
+  return path.join(app.getPath('documents'), 'TerraMesh', 'Projects');
+}
+
+function resolveSafeSubpath(rootDir, relPath) {
+  if (typeof relPath !== 'string' || !relPath.trim()) {
+    throw new Error('Invalid relative artifact path.');
+  }
+  const normalizedRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const rootResolved = path.resolve(rootDir);
+  const fullResolved = path.resolve(rootResolved, normalizedRel);
+  const rootPrefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
+  if (fullResolved !== rootResolved && !fullResolved.startsWith(rootPrefix)) {
+    throw new Error(`Unsafe path outside project directory: ${relPath}`);
+  }
+  return fullResolved;
+}
+
+function registerProjectIpcHandlers() {
+  ipcMain.handle('project:getDefaultDir', async () => {
+    const dir = getDefaultProjectsDirPath();
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {
+      // Directory will be created on project save if Documents is temporarily unavailable
+    }
+    return dir;
+  });
+
+  ipcMain.handle('project:selectFolder', async (_event, defaultPath) => {
+    const fallback = defaultPath && typeof defaultPath === 'string' ? defaultPath : getDefaultProjectsDirPath();
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Select TerraMesh Projects Folder',
+      defaultPath: fallback,
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('project:openFileDialog', async (_event, defaultPath) => {
+    const fallback = defaultPath && typeof defaultPath === 'string' ? defaultPath : getDefaultProjectsDirPath();
+    const res = await dialog.showOpenDialog(mainWindow || undefined, {
+      title: 'Open TerraMesh Project (.tmproj)',
+      defaultPath: fallback,
+      properties: ['openFile'],
+      filters: [
+        { name: 'TerraMesh Project', extensions: ['tmproj'] },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    });
+    if (res.canceled || !res.filePaths || res.filePaths.length === 0) return null;
+    return res.filePaths[0];
+  });
+
+  ipcMain.handle('project:saveWorkspace', async (_event, payload) => {
+    if (!payload || typeof payload !== 'object') {
+      return { ok: false, error: 'Missing project payload.' };
+    }
+    const { projectDir, manifestFileName, manifestJson, files } = payload;
+    if (typeof projectDir !== 'string' || !projectDir.trim()) {
+      return { ok: false, error: 'Invalid project directory.' };
+    }
+    if (typeof manifestFileName !== 'string' || !manifestFileName.trim() || manifestFileName.includes('/') || manifestFileName.includes('\\')) {
+      return { ok: false, error: 'Invalid manifest file name.' };
+    }
+
+    try {
+      const rootDir = path.resolve(projectDir);
+      fs.mkdirSync(rootDir, { recursive: true });
+      // Ensure standard TerraMesh / Pix4D-style folder structure always exists
+      fs.mkdirSync(path.join(rootDir, '1_initial'), { recursive: true });
+      fs.mkdirSync(path.join(rootDir, '2_densification'), { recursive: true });
+      fs.mkdirSync(path.join(rootDir, '3_dsm_ortho'), { recursive: true });
+
+      const manifestPath = resolveSafeSubpath(rootDir, manifestFileName);
+      fs.writeFileSync(manifestPath, manifestJson, 'utf8');
+
+      let totalBytes = Buffer.byteLength(manifestJson, 'utf8');
+
+      if (Array.isArray(files)) {
+        for (const entry of files) {
+          if (!entry || typeof entry.relPath !== 'string') continue;
+          const targetPath = resolveSafeSubpath(rootDir, entry.relPath);
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+          const buf =
+            typeof entry.data === 'string'
+              ? Buffer.from(entry.data, 'utf8')
+              : Buffer.from(entry.data.buffer, entry.data.byteOffset, entry.data.byteLength);
+          fs.writeFileSync(targetPath, buf);
+          totalBytes += buf.byteLength;
+        }
+      }
+
+      return {
+        ok: true,
+        projectDir: rootDir,
+        projectFilePath: manifestPath,
+        sizeBytes: totalBytes,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err && err.message ? err.message : 'Failed to save project workspace to disk.',
+      };
+    }
+  });
+
+  ipcMain.handle('project:loadWorkspace', async (_event, projectFilePath) => {
+    if (typeof projectFilePath !== 'string' || !projectFilePath.trim()) {
+      return { ok: false, error: 'Invalid project file path.' };
+    }
+    try {
+      const resolvedFile = path.resolve(projectFilePath);
+      if (!fs.existsSync(resolvedFile)) {
+        return { ok: false, error: `Project file not found: ${resolvedFile}` };
+      }
+
+      const rawBuf = fs.readFileSync(resolvedFile);
+      // Detect if user opened a browser-exported ZIP-packed .tmproj archive
+      if (rawBuf.length >= 4 && rawBuf[0] === 0x50 && rawBuf[1] === 0x4b && rawBuf[2] === 0x03 && rawBuf[3] === 0x04) {
+        return {
+          ok: true,
+          isZipArchive: true,
+          projectDir: path.dirname(resolvedFile),
+          projectFilePath: resolvedFile,
+          zipBytes: new Uint8Array(rawBuf.buffer, rawBuf.byteOffset, rawBuf.byteLength),
+        };
+      }
+
+      const manifestText = rawBuf.toString('utf8');
+      const manifest = JSON.parse(manifestText);
+      const rootDir = path.dirname(resolvedFile);
+      const files = {};
+
+      const artifactPaths = [];
+      if (manifest && manifest.artifacts && typeof manifest.artifacts === 'object') {
+        for (const val of Object.values(manifest.artifacts)) {
+          if (typeof val === 'string') artifactPaths.push(val);
+        }
+      }
+      if (manifest && Array.isArray(manifest.imageFiles)) {
+        for (const imgEntry of manifest.imageFiles) {
+          if (imgEntry && typeof imgEntry.relPath === 'string') {
+            artifactPaths.push(imgEntry.relPath);
+          }
+        }
+      }
+
+      for (const relPath of artifactPaths) {
+        try {
+          const full = resolveSafeSubpath(rootDir, relPath);
+          if (fs.existsSync(full)) {
+            const dataBuf = fs.readFileSync(full);
+            files[relPath] = new Uint8Array(dataBuf.buffer, dataBuf.byteOffset, dataBuf.byteLength);
+          }
+        } catch {
+          // Skip unreadable optional artifact
+        }
+      }
+
+      return {
+        ok: true,
+        isZipArchive: false,
+        projectDir: rootDir,
+        projectFilePath: resolvedFile,
+        manifest,
+        files,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err && err.message ? err.message : 'Failed to load project workspace from disk.',
+      };
+    }
+  });
+}
+
 function sendSplashProgress(percent, message) {
   if (splashWindow && !splashWindow.isDestroyed() && splashWindow.webContents) {
     splashWindow.webContents.send('splash:progress', { percent, message });
   }
 }
 
+function getAppIconPath() {
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(__dirname, 'icons', 'icon.ico'),
+          path.join(__dirname, 'icons', 'icon.png'),
+          path.join(__dirname, '..', 'dist', 'assets', 'aistudio', 'terramesh-icon.png'),
+        ]
+      : [
+          path.join(__dirname, 'icons', 'icon.png'),
+          path.join(__dirname, '..', 'dist', 'assets', 'aistudio', 'terramesh-icon.png'),
+        ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
+
 function createSplashWindow() {
-  const iconPath = path.join(__dirname, '..', 'dist', 'assets', 'aistudio', 'mesh_only_f24e297d.png');
+  const iconPath = getAppIconPath();
 
   splashWindow = new BrowserWindow({
     width: 520,
@@ -59,7 +256,7 @@ function createSplashWindow() {
 function createMainWindow() {
   const splashShownAt = Date.now();
   const minSplashDurationMs = 1500;
-  const iconPath = path.join(__dirname, '..', 'dist', 'assets', 'aistudio', 'mesh_only_f24e297d.png');
+  const iconPath = getAppIconPath();
 
   mainWindow = new BrowserWindow({
     width: 1480,
@@ -140,6 +337,7 @@ function createMainWindow() {
 }
 
 app.whenReady().then(() => {
+  registerProjectIpcHandlers();
   createSplashWindow();
   createMainWindow();
 

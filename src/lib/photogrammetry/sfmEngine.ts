@@ -3563,19 +3563,19 @@ export async function runStep2DenseMVS(
 
   const { widthM, depthM } = step1Terrain;
   const maxGridDim =
-    opts.meshResolution === 'high' ? 280 : opts.meshResolution === 'low' ? 128 : 192;
+    opts.meshResolution === 'high' ? 640 : opts.meshResolution === 'low' ? 160 : 320;
   const gridCols =
     widthM >= depthM
       ? maxGridDim
-      : Math.max(48, Math.round((widthM / Math.max(1, depthM)) * maxGridDim));
+      : Math.max(64, Math.round((widthM / Math.max(1, depthM)) * maxGridDim));
   const gridRows =
     depthM >= widthM
       ? maxGridDim
-      : Math.max(48, Math.round((depthM / Math.max(1, widthM)) * maxGridDim));
+      : Math.max(64, Math.round((depthM / Math.max(1, widthM)) * maxGridDim));
   const totalCells = gridCols * gridRows;
 
-  // Reservoir-capped per-cell elevation samples (max 64 per cell -> ultra-fast O(N) SOR on 20M–50M+ points!)
-  const MAX_CELL_SAMPLES = 64;
+  // Reservoir-capped per-cell elevation samples (memory-efficient O(N) SOR on 20M–50M+ points!)
+  const MAX_CELL_SAMPLES = opts.meshResolution === 'high' ? 24 : 48;
   const cellYs: number[][] = Array.from({ length: totalCells }, () => []);
   const cellR = new Float32Array(totalCells);
   const cellG = new Float32Array(totalCells);
@@ -3818,44 +3818,91 @@ export async function runStep2DenseMVS(
     if (newlyFilled === 0) break;
   }
 
-  // Edge-preserving 3x3 spatial median filter on DSM surface
+  // Feature-preserving 3D Mesh surface refinement (NO rock-melting isotropic blur on High Resolution!)
+  // - High Resolution: spike-only 3x3 MAD impulse removal (0 smoothing passes -> sharp boulders, edges & quarry faces!)
+  // - Medium Resolution: spike-only MAD + 1 edge-preserving bilateral pass (smooths flat ground while preserving vertical edges)
+  // - Low Resolution: 3x3 median + 1 edge-preserving bilateral pass
   const medScratch: number[] = [];
+  const devScratch2: number[] = [];
   tmpElev.set(elevGrid);
-  for (let r = 1; r < gridRows - 1; r++) {
-    for (let c = 1; c < gridCols - 1; c++) {
-      const idx = r * gridCols + c;
-      if (!coverageMask[idx]) continue;
-      medScratch.length = 0;
-      for (let dr = -1; dr <= 1; dr++) {
-        const rr = r + dr;
-        for (let dc = -1; dc <= 1; dc++) {
-          const nIdx = rr * gridCols + (c + dc);
-          if (coverageMask[nIdx]) medScratch.push(elevGrid[nIdx]);
+
+  if (opts.meshResolution === 'low') {
+    for (let r = 1; r < gridRows - 1; r++) {
+      for (let c = 1; c < gridCols - 1; c++) {
+        const idx = r * gridCols + c;
+        if (!coverageMask[idx]) continue;
+        medScratch.length = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const rr = r + dr;
+          for (let dc = -1; dc <= 1; dc++) {
+            const nIdx = rr * gridCols + (c + dc);
+            if (coverageMask[nIdx]) medScratch.push(elevGrid[nIdx]);
+          }
+        }
+        if (medScratch.length >= 3) {
+          medScratch.sort((a, b) => a - b);
+          tmpElev[idx] = medScratch[Math.floor(medScratch.length / 2)];
         }
       }
-      if (medScratch.length >= 3) {
+    }
+    elevGrid.set(tmpElev);
+  } else {
+    // Spike-only impulse rejection: preserves sharp rock facets & ledges completely intact!
+    for (let r = 1; r < gridRows - 1; r++) {
+      for (let c = 1; c < gridCols - 1; c++) {
+        const idx = r * gridCols + c;
+        if (!coverageMask[idx]) continue;
+        medScratch.length = 0;
+        for (let dr = -1; dr <= 1; dr++) {
+          const rr = r + dr;
+          for (let dc = -1; dc <= 1; dc++) {
+            if (dr === 0 && dc === 0) continue;
+            const nIdx = rr * gridCols + (c + dc);
+            if (coverageMask[nIdx]) medScratch.push(elevGrid[nIdx]);
+          }
+        }
+        if (medScratch.length < 4) continue;
         medScratch.sort((a, b) => a - b);
-        tmpElev[idx] = medScratch[Math.floor(medScratch.length / 2)];
+        const nbrMed = medScratch[Math.floor(medScratch.length / 2)];
+        devScratch2.length = medScratch.length;
+        for (let k = 0; k < medScratch.length; k++) {
+          devScratch2[k] = Math.abs(medScratch[k] - nbrMed);
+        }
+        devScratch2.sort((a, b) => a - b);
+        const nbrMad = devScratch2[Math.floor(devScratch2.length / 2)] * 1.4826;
+        // Dense populated rock cells require a much larger deviation to be considered a spike
+        const spikeTol =
+          cleanCellCnt[idx] >= 3
+            ? Math.max(0.85, nbrMad * 4.2)
+            : Math.max(0.4, nbrMad * 2.8);
+        if (Math.abs(elevGrid[idx] - nbrMed) > spikeTol) {
+          tmpElev[idx] = nbrMed;
+        }
       }
     }
+    elevGrid.set(tmpElev);
   }
-  elevGrid.set(tmpElev);
 
-  // Gentle 2-pass smoothing over covered DSM cells
-  for (let sPass = 0; sPass < 2; sPass++) {
+  // Edge-preserving bilateral pass ONLY for Medium / Low (High Resolution keeps raw crisp geometry!)
+  if (opts.meshResolution !== 'high') {
+    const sigmaZ = opts.meshResolution === 'low' ? 0.45 : 0.28;
+    const invTwoSigmaSq = 1 / (2 * sigmaZ * sigmaZ);
     tmpElev.set(elevGrid);
     for (let r = 1; r < gridRows - 1; r++) {
       for (let c = 1; c < gridCols - 1; c++) {
         const idx = r * gridCols + c;
         if (!coverageMask[idx]) continue;
-        let sum = elevGrid[idx] * 4;
-        let wSum = 4;
+        const centerH = elevGrid[idx];
+        let sum = centerH * 2.5;
+        let wSum = 2.5;
         const nbrs = [idx - 1, idx + 1, idx - gridCols, idx + gridCols];
         for (const ni of nbrs) {
-          if (coverageMask[ni]) {
-            sum += elevGrid[ni];
-            wSum += 1;
-          }
+          if (!coverageMask[ni]) continue;
+          const nh = elevGrid[ni];
+          const dz = nh - centerH;
+          const w = Math.exp(-dz * dz * invTwoSigmaSq);
+          sum += nh * w;
+          wSum += w;
         }
         tmpElev[idx] = sum / wSum;
       }
@@ -3972,7 +4019,8 @@ export async function runStep2DenseMVS(
       if (hVal < minElevM) minElevM = hVal;
       if (hVal > maxElevM) maxElevM = hVal;
 
-      let rAcc = 0, gAcc = 0, bAcc = 0, wAcc = 0;
+      let bestWeight = -1;
+      let bestR = 0, bestG = 0, bestB = 0;
       for (let i = 0; i < n; i++) {
         const buf = buffers[i];
         if (!buf) continue;
@@ -3982,21 +4030,23 @@ export async function runStep2DenseMVS(
         const dz = proj.v - 0.5;
         const r2 = Math.min(0.99, (dx * dx + dz * dz) * 3.8);
         const weight = Math.pow(1 - r2, 3) + 0.002;
-        const [cr, cg, cb] = sampleRgbBilinear(
-          buf,
-          proj.u * (buf.width - 1),
-          proj.v * (buf.height - 1)
-        );
-        rAcc += cr * weight;
-        gAcc += cg * weight;
-        bAcc += cb * weight;
-        wAcc += weight;
+        if (weight > bestWeight) {
+          bestWeight = weight;
+          const [cr, cg, cb] = sampleRgbBilinear(
+            buf,
+            proj.u * (buf.width - 1),
+            proj.v * (buf.height - 1)
+          );
+          bestR = cr;
+          bestG = cg;
+          bestB = cb;
+        }
       }
 
-      if (wAcc > 0) {
-        rgbColors[idx * 3] = Math.round(rAcc / wAcc);
-        rgbColors[idx * 3 + 1] = Math.round(gAcc / wAcc);
-        rgbColors[idx * 3 + 2] = Math.round(bAcc / wAcc);
+      if (bestWeight > 0) {
+        rgbColors[idx * 3] = Math.round(bestR);
+        rgbColors[idx * 3 + 1] = Math.round(bestG);
+        rgbColors[idx * 3 + 2] = Math.round(bestB);
       } else if (cellCnt[idx] > 0) {
         rgbColors[idx * 3] = Math.round(cellR[idx] / cellCnt[idx]);
         rgbColors[idx * 3 + 1] = Math.round(cellG[idx] / cellCnt[idx]);
@@ -4241,52 +4291,109 @@ export function rebuildSurfaceFromActivePoints(
     if (newlyFilled === 0) break;
   }
 
-  // Step 3 DSM Surface Smoothing (Sharp / Medium / Smooth)
+  // Step 3 DSM Surface Smoothing (Sharp / Medium / Smooth — edge-preserving so rocks never melt!)
   if (s3Opts.dsmSurfaceSmoothing) {
-    // 1x 3x3 edge-preserving median pass
     const medScratch: number[] = [];
+    const devScratch3: number[] = [];
     tmpElev.set(elevGrid);
-    for (let r = 1; r < gridRows - 1; r++) {
-      for (let c = 1; c < gridCols - 1; c++) {
-        const idx = r * gridCols + c;
-        if (!coverageMask[idx]) continue;
-        medScratch.length = 0;
-        for (let dr = -1; dr <= 1; dr++) {
-          const rr = r + dr;
-          for (let dc = -1; dc <= 1; dc++) {
-            const nIdx = rr * gridCols + (c + dc);
-            if (coverageMask[nIdx] && filled[nIdx]) medScratch.push(elevGrid[nIdx]);
-          }
-        }
-        if (medScratch.length >= 3) {
-          medScratch.sort((a, b) => a - b);
-          tmpElev[idx] = medScratch[Math.floor(medScratch.length / 2)];
-        }
-      }
-    }
-    elevGrid.set(tmpElev);
 
-    const laplacianPasses =
-      s3Opts.dsmSmoothingType === 'sharp' ? 0 : s3Opts.dsmSmoothingType === 'smooth' ? 5 : 2;
-    for (let sPass = 0; sPass < laplacianPasses; sPass++) {
-      tmpElev.set(elevGrid);
+    if (s3Opts.dsmSmoothingType === 'smooth') {
+      // Smooth mode: 3x3 median + 3 Laplacian passes
       for (let r = 1; r < gridRows - 1; r++) {
         for (let c = 1; c < gridCols - 1; c++) {
           const idx = r * gridCols + c;
           if (!coverageMask[idx]) continue;
-          let sum = elevGrid[idx] * 4;
-          let wSum = 4;
-          const nbrs = [idx - 1, idx + 1, idx - gridCols, idx + gridCols];
-          for (const ni of nbrs) {
-            if (coverageMask[ni] && filled[ni]) {
-              sum += elevGrid[ni];
-              wSum += 1;
+          medScratch.length = 0;
+          for (let dr = -1; dr <= 1; dr++) {
+            const rr = r + dr;
+            for (let dc = -1; dc <= 1; dc++) {
+              const nIdx = rr * gridCols + (c + dc);
+              if (coverageMask[nIdx] && filled[nIdx]) medScratch.push(elevGrid[nIdx]);
             }
           }
-          tmpElev[idx] = sum / wSum;
+          if (medScratch.length >= 3) {
+            medScratch.sort((a, b) => a - b);
+            tmpElev[idx] = medScratch[Math.floor(medScratch.length / 2)];
+          }
         }
       }
       elevGrid.set(tmpElev);
+
+      for (let sPass = 0; sPass < 3; sPass++) {
+        tmpElev.set(elevGrid);
+        for (let r = 1; r < gridRows - 1; r++) {
+          for (let c = 1; c < gridCols - 1; c++) {
+            const idx = r * gridCols + c;
+            if (!coverageMask[idx]) continue;
+            let sum = elevGrid[idx] * 4;
+            let wSum = 4;
+            const nbrs = [idx - 1, idx + 1, idx - gridCols, idx + gridCols];
+            for (const ni of nbrs) {
+              if (coverageMask[ni] && filled[ni]) {
+                sum += elevGrid[ni];
+                wSum += 1;
+              }
+            }
+            tmpElev[idx] = sum / wSum;
+          }
+        }
+        elevGrid.set(tmpElev);
+      }
+    } else {
+      // Sharp & Medium modes: spike-only MAD impulse removal (never rounds boulders/ledges!)
+      for (let r = 1; r < gridRows - 1; r++) {
+        for (let c = 1; c < gridCols - 1; c++) {
+          const idx = r * gridCols + c;
+          if (!coverageMask[idx]) continue;
+          medScratch.length = 0;
+          for (let dr = -1; dr <= 1; dr++) {
+            const rr = r + dr;
+            for (let dc = -1; dc <= 1; dc++) {
+              if (dr === 0 && dc === 0) continue;
+              const nIdx = rr * gridCols + (c + dc);
+              if (coverageMask[nIdx] && filled[nIdx]) medScratch.push(elevGrid[nIdx]);
+            }
+          }
+          if (medScratch.length < 4) continue;
+          medScratch.sort((a, b) => a - b);
+          const med = medScratch[Math.floor(medScratch.length / 2)];
+          devScratch3.length = medScratch.length;
+          for (let k = 0; k < medScratch.length; k++) devScratch3[k] = Math.abs(medScratch[k] - med);
+          devScratch3.sort((a, b) => a - b);
+          const mad = devScratch3[Math.floor(devScratch3.length / 2)] * 1.4826;
+          const tol = cellCnt[idx] >= 3 ? Math.max(0.85, mad * 4.2) : Math.max(0.45, mad * 2.8);
+          if (Math.abs(elevGrid[idx] - med) > tol) {
+            tmpElev[idx] = med;
+          }
+        }
+      }
+      elevGrid.set(tmpElev);
+
+      // Medium mode adds 1 edge-preserving bilateral pass (Sharp mode keeps 100% raw geometry!)
+      if (s3Opts.dsmSmoothingType === 'medium') {
+        const invTwoSigmaSq = 1 / (2 * 0.28 * 0.28);
+        tmpElev.set(elevGrid);
+        for (let r = 1; r < gridRows - 1; r++) {
+          for (let c = 1; c < gridCols - 1; c++) {
+            const idx = r * gridCols + c;
+            if (!coverageMask[idx]) continue;
+            const centerH = elevGrid[idx];
+            let sum = centerH * 2.5;
+            let wSum = 2.5;
+            const nbrs = [idx - 1, idx + 1, idx - gridCols, idx + gridCols];
+            for (const ni of nbrs) {
+              if (!coverageMask[ni] || !filled[ni]) continue;
+              const nh = elevGrid[ni];
+              const dz = nh - centerH;
+              const w = Math.exp(-dz * dz * invTwoSigmaSq);
+              sum += nh * w;
+              wSum += w;
+            }
+            tmpElev[idx] = sum / wSum;
+          }
+        }
+        elevGrid.set(tmpElev);
+      }
     }
   }
 

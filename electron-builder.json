@@ -7,13 +7,15 @@
   "buildDependenciesFromSource": false,
   "directories": {
     "app": "build-stage",
-    "output": "release"
+    "output": "release",
+    "buildResources": "electron/icons"
   },
   "files": [
     "**/*"
   ],
   "win": {
-    "signAndEditExecutable": false,
+    "icon": "electron/icons/icon.ico",
+    "signAndEditExecutable": true,
     "target": [
       {
         "target": "nsis",
@@ -27,6 +29,10 @@
   },
   "nsis": {
     "artifactName": "${productName}-${version}-Setup-${arch}.${ext}",
+    "installerIcon": "electron/icons/icon.ico",
+    "uninstallerIcon": "electron/icons/icon.ico",
+    "installerHeaderIcon": "electron/icons/icon.ico",
+    "shortcutName": "TerraMesh",
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
     "createDesktopShortcut": true,

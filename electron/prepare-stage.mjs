@@ -31,6 +31,15 @@ for (const fileName of ['main.cjs', 'preload.cjs', 'splash.html', 'splash-preloa
   );
 }
 
+// Copy Windows & desktop application icons
+const iconsSrcDir = path.join(rootDir, 'electron', 'icons');
+if (fs.existsSync(iconsSrcDir)) {
+  fs.cpSync(iconsSrcDir, path.join(stageDir, 'electron', 'icons'), {
+    recursive: true,
+    force: true,
+  });
+}
+
 // Write minimal production package.json with zero runtime dependencies
 // (all frontend code is bundled by Vite into dist/, preventing node_modules scanning/peer errors)
 const stagePkg = {

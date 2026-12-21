@@ -251,6 +251,17 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
   const [reoptBanner, setReoptBanner] = useState<string | null>(null);
 
   const [shadingMode, setShadingMode] = useState<ShadingMode>('rgb');
+  const [pointSizeScale, setPointSizeScale] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('terramesh_raycloud_point_size_v1'));
+      if (Number.isFinite(saved) && saved >= 0.2 && saved <= 5.0) return saved;
+    } catch {
+      // Ignore storage errors
+    }
+    return 1.0;
+  });
+  const pointSizeScaleRef = useRef<number>(pointSizeScale);
+  pointSizeScaleRef.current = pointSizeScale;
   const [measureMode, setMeasureMode] = useState<MeasurementMode>('orbit');
   const [dockCollapsed, setDockCollapsed] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -839,7 +850,8 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     }
     tieGeom.setAttribute('color', new THREE.BufferAttribute(tieNormCols, 3));
     tieGeom.computeBoundingSphere();
-    (refs.tiePointsObj.material as THREE.PointsMaterial).size = Math.max(0.8, Math.min(3.5, span * 0.01));
+    (refs.tiePointsObj.material as THREE.PointsMaterial).size =
+      Math.max(0.8, Math.min(3.5, span * 0.01)) * pointSizeScaleRef.current;
 
     // Update Step 2: Real Dense MVS Point Cloud split into Active & Disabled layers (Uint8Array normalized colors).
     // For massive 20M–100M+ point clouds, automatically render a uniform 3.5M-point GPU LOD subset so
@@ -967,7 +979,7 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
     disabledBaseColorsRef.current = finalDisabledBaseCol;
     setGpuDisplayedCount(ai + di);
 
-    const ptSize = Math.max(0.35, Math.min(2.0, span * 0.0045));
+    const ptSize = Math.max(0.35, Math.min(2.0, span * 0.0045)) * pointSizeScaleRef.current;
     const pcGeom = refs.pointCloudObj.geometry;
     pcGeom.setAttribute('position', new THREE.BufferAttribute(finalActivePos, 3));
     pcGeom.setAttribute('color', new THREE.BufferAttribute(finalActiveCol, 3, true));
@@ -982,6 +994,26 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
 
     refs.requestRender();
   }, [terrain, shadingMode]);
+
+  // Live point size update (instant GPU uniform update without rebuilding buffers)
+  useEffect(() => {
+    try {
+      localStorage.setItem('terramesh_raycloud_point_size_v1', String(pointSizeScale));
+    } catch {
+      // Ignore storage errors
+    }
+    const refs = sceneRefs.current;
+    if (!refs) return;
+    const span = Math.max(terrain.widthM, terrain.depthM, 80);
+    const baseTieSize = Math.max(0.8, Math.min(3.5, span * 0.01));
+    const baseDenseSize = Math.max(0.35, Math.min(2.0, span * 0.0045));
+
+    (refs.tiePointsObj.material as THREE.PointsMaterial).size = baseTieSize * pointSizeScale;
+    (refs.pointCloudObj.material as THREE.PointsMaterial).size = baseDenseSize * pointSizeScale;
+    (refs.disabledCloudObj.material as THREE.PointsMaterial).size =
+      baseDenseSize * 1.1 * pointSizeScale;
+    refs.requestRender();
+  }, [pointSizeScale, terrain.widthM, terrain.depthM]);
 
   // Apply Pix4D step-gated layer visibility
   useEffect(() => {
@@ -2521,6 +2553,36 @@ export const RayCloudViewport: React.FC<RayCloudViewportProps> = ({
                   {m === 'rgb' ? 'RGB' : m === 'elevation' ? 'Elev' : 'Slope'}
                 </button>
               ))}
+            </div>
+
+            <div className="h-4 w-px bg-white/10 shrink-0" />
+
+            {/* Point Cloud Display Size Slider */}
+            <div
+              className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#0d1117] shrink-0"
+              title="Adjust point cloud display size in the RayCloud viewer"
+            >
+              <span className="text-[11px] font-medium text-slate-400 whitespace-nowrap">
+                Pt Size
+              </span>
+              <input
+                type="range"
+                min={0.2}
+                max={5.0}
+                step={0.1}
+                value={pointSizeScale}
+                onChange={(e) => setPointSizeScale(Number(e.target.value))}
+                aria-label="Point cloud display size"
+                className="w-20 h-1 accent-amber-500 cursor-pointer"
+              />
+              <button
+                type="button"
+                onClick={() => setPointSizeScale(1.0)}
+                title="Reset point size to default (1.0x)"
+                className="font-mono text-[11px] text-amber-300 hover:text-amber-200 tabular-nums w-8 text-right shrink-0"
+              >
+                {pointSizeScale.toFixed(1)}×
+              </button>
             </div>
 
             <div className="h-4 w-px bg-white/10 shrink-0" />

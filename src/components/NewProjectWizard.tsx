@@ -1,9 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  Camera,
   Check,
   Folder,
+  FolderOpen,
   Globe,
   ImagePlus,
   Search,
@@ -12,9 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  CameraIntrinsics,
   CRSDefinition,
   DroneImage,
   ProcessingTemplateId,
+  RollingShutterState,
   StepSelection,
   UnitSystem,
 } from '../types/photogrammetry';
@@ -23,15 +27,23 @@ import {
   DEFAULT_CRS,
   validateProj4String,
 } from '../lib/geospatial/crsDatabase';
+import {
+  CAMERA_PRESETS,
+  DEFAULT_ROLLING_SHUTTER,
+  evaluateRollingShutterShift,
+} from '../lib/geospatial/cameraCalibration';
 import { parseJpegExif } from '../lib/geospatial/exifParser';
 import { computeFlightLocalLayout } from '../lib/photogrammetry/sfmEngine';
 
 export interface NewProjectWizardResult {
   name: string;
+  projectDir: string;
   locationPath: string;
   images: DroneImage[];
   crs: CRSDefinition;
   unitSystem: UnitSystem;
+  camera: CameraIntrinsics;
+  rollingShutter: RollingShutterState;
   template: ProcessingTemplateId;
   initialStepSelection: StepSelection;
   startImmediately: boolean;
@@ -41,6 +53,12 @@ interface NewProjectWizardProps {
   onCancel: () => void;
   onFinish: (result: NewProjectWizardResult) => void;
 }
+
+type DesktopBridge = {
+  isDesktop?: boolean;
+  getDefaultProjectsDir?: () => Promise<string>;
+  selectProjectFolder?: (defaultPath?: string) => Promise<string | null>;
+};
 
 const TEMPLATES: Array<{
   id: ProcessingTemplateId;
@@ -58,7 +76,7 @@ const TEMPLATES: Array<{
     id: '3d_models',
     title: '3D Models (High Detail)',
     subtitle: 'Oblique structures, towers & textured SLPK meshes',
-    detail: 'Full-scale point densification with high-resolution textured mesh and rolling shutter compensation.',
+    detail: 'Full-scale point densification with high-resolution crisp 3D mesh and rolling shutter compensation.',
   },
   {
     id: 'rapid',
@@ -74,12 +92,68 @@ const TEMPLATES: Array<{
   },
 ];
 
-export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, onFinish }) => {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+function sanitizeFolderName(name: string): string {
+  const clean = name.trim().replace(/[<>:"/\\|?*]+/g, '_');
+  return clean || 'Untitled_Project';
+}
 
-  // Step 1: Project Name & Location
+function matchCameraPresetFromImage(img: DroneImage): CameraIntrinsics {
+  const modelStr = (img.cameraModel || '').toLowerCase();
+  let matched = CAMERA_PRESETS[0];
+
+  if (modelStr.includes('p1') || modelStr.includes('zenmuse')) {
+    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_p1_35') || matched;
+  } else if (modelStr.includes('fc6310') || modelStr.includes('phantom')) {
+    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_p4p') || matched;
+  } else if (modelStr.includes('mini') || modelStr.includes('fc8482')) {
+    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_mini4pro') || matched;
+  } else if (modelStr.includes('autel') || modelStr.includes('evo') || modelStr.includes('xt705')) {
+    matched = CAMERA_PRESETS.find((c) => c.id === 'autel_evo2pro') || matched;
+  } else if (modelStr.includes('m3e') || modelStr.includes('mavic 3')) {
+    matched = CAMERA_PRESETS.find((c) => c.id === 'dji_m3e') || matched;
+  }
+
+  const w = img.width || matched.imageWidthPx;
+  const h = img.height || matched.imageHeightPx;
+  const focalMm = img.focalLengthMm && img.focalLengthMm > 1 ? img.focalLengthMm : matched.focalLengthMm;
+  const sensorW = matched.sensorWidthMm;
+  const focalPx = Number(((focalMm / sensorW) * w).toFixed(2));
+
+  return {
+    ...matched,
+    imageWidthPx: w,
+    imageHeightPx: h,
+    focalLengthMm: Number(focalMm.toFixed(3)),
+    focalLengthPx: focalPx,
+    cxPx: Number((w * 0.5).toFixed(1)),
+    cyPx: Number((h * 0.5).toFixed(1)),
+  };
+}
+
+export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, onFinish }) => {
+  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+
+  // Step 1: Project Name & Default Location (C:\Users\<Current Windows User>\Documents\TerraMesh\Projects)
   const [projectName, setProjectName] = useState('Site_Survey_2026');
-  const [baseFolder, setBaseFolder] = useState('C:\\Users\\Surveyor\\Documents\\TerraMesh');
+  const [baseFolder, setBaseFolder] = useState('C:\\Users\\User\\Documents\\TerraMesh\\Projects');
+  const [isDesktop, setIsDesktop] = useState(false);
+
+  useEffect(() => {
+    const bridge = (window as Window & { terrameshDesktop?: DesktopBridge }).terrameshDesktop;
+    if (bridge?.isDesktop) {
+      setIsDesktop(true);
+      if (bridge.getDefaultProjectsDir) {
+        bridge
+          .getDefaultProjectsDir()
+          .then((dir) => {
+            if (dir && typeof dir === 'string') setBaseFolder(dir);
+          })
+          .catch(() => {
+            // Keep default path on IPC error
+          });
+      }
+    }
+  }, []);
 
   // Step 2: Drone Imagery
   const [images, setImages] = useState<DroneImage[]>([]);
@@ -98,7 +172,16 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
   );
   const [customError, setCustomError] = useState<string | null>(null);
 
-  // Step 4: Template & Initial Processing Choices
+  // Step 4: Camera Calibration & Rolling Shutter
+  const [camera, setCamera] = useState<CameraIntrinsics>(CAMERA_PRESETS[0]);
+  const [rollingShutter, setRollingShutter] = useState<RollingShutterState>({
+    ...DEFAULT_ROLLING_SHUTTER,
+    enabled: CAMERA_PRESETS[0].shutterModel === 'linear_rolling',
+    readoutTimeMs: CAMERA_PRESETS[0].readoutTimeMs,
+  });
+  const [cameraUserEdited, setCameraUserEdited] = useState(false);
+
+  // Step 5: Template & Initial Processing Choices
   const [template, setTemplate] = useState<ProcessingTemplateId>('3d_maps');
   const [initialStepSelection, setInitialStepSelection] = useState<StepSelection>({
     step1: true,
@@ -107,7 +190,11 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
   });
   const [startImmediately, setStartImmediately] = useState(false);
 
-  const fullPath = `${baseFolder.replace(/[\\/]+$/, '')}\\${projectName.trim() || 'Untitled'}.tmproj`;
+  const safeFolder = sanitizeFolderName(projectName);
+  const cleanBase = baseFolder.replace(/[\\/]+$/, '');
+  const sep = cleanBase.includes('/') && !cleanBase.includes('\\') ? '/' : '\\';
+  const projectDir = `${cleanBase}${sep}${safeFolder}`;
+  const fullPath = `${projectDir}${sep}${safeFolder}.tmproj`;
 
   const allMatchingCRS = useMemo(() => {
     const q = crsSearch.trim().toLowerCase();
@@ -115,7 +202,6 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
       if (datumFilter !== 'all' && c.datum !== datumFilter) {
         return false;
       }
-      // Prioritize matching units if no search query (except NAD27 State Plane which is ftUS-only)
       if (!q && datumFilter !== 'NAD27') {
         if (unitSystem === 'us_ft' && c.category === 'state_plane_m') return false;
         if (unitSystem === 'metric' && c.category === 'state_plane_ft') return false;
@@ -133,9 +219,20 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
 
   const filteredCRS = useMemo(() => allMatchingCRS.slice(0, 150), [allMatchingCRS]);
 
+  const rsEdgePreview = useMemo(
+    () => evaluateRollingShutterShift(0.5, rollingShutter, camera, 68),
+    [rollingShutter, camera]
+  );
+
+  const handleBrowseFolder = async () => {
+    const bridge = (window as Window & { terrameshDesktop?: DesktopBridge }).terrameshDesktop;
+    if (!bridge?.selectProjectFolder) return;
+    const picked = await bridge.selectProjectFolder(baseFolder);
+    if (picked) setBaseFolder(picked);
+  };
+
   const handleUnitChange = (nextUnit: UnitSystem) => {
     setUnitSystem(nextUnit);
-    // Flip between State Plane ftUS/ft and Meters while preserving the selected datum
     if (selectedCRS.state && selectedCRS.zone) {
       const targetCat = nextUnit === 'us_ft' ? 'state_plane_ft' : 'state_plane_m';
       const sameDatumMatch = CRS_CATALOG.find(
@@ -166,7 +263,6 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
       const files = Array.from(fileList);
       const parsed: DroneImage[] = [];
 
-      // First pass: extract EXIF to compute centroid if GPS present
       const rawItems: Array<{
         file: File;
         exif: ReturnType<typeof parseJpegExif>;
@@ -225,6 +321,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
             [item.exif.make, item.exif.model].filter(Boolean).join(' ') ||
             'DJI Mavic 3 Enterprise (M3E)',
           timestamp: item.exif.dateTime ?? new Date().toISOString(),
+          enabled: true,
           calibrated: false,
           previewUrl: item.previewUrl,
           isUserUpload: true,
@@ -233,9 +330,43 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
       });
 
       setImages((prev) => [...prev, ...parsed]);
+
+      // Auto-populate Step 4 Camera Calibration & Rolling Shutter from first image EXIF unless user edited manually
+      if (!cameraUserEdited && parsed.length > 0) {
+        const detected = matchCameraPresetFromImage(parsed[0]);
+        setCamera(detected);
+        setRollingShutter((prev) => ({
+          ...prev,
+          enabled: detected.shutterModel === 'linear_rolling',
+          readoutTimeMs: detected.readoutTimeMs,
+        }));
+      }
     } finally {
       setParsingImages(false);
     }
+  };
+
+  const handleSelectCameraPreset = (presetId: string) => {
+    const preset = CAMERA_PRESETS.find((c) => c.id === presetId);
+    if (!preset) return;
+    setCameraUserEdited(true);
+    const refImg = images[0];
+    const w = refImg?.width || preset.imageWidthPx;
+    const h = refImg?.height || preset.imageHeightPx;
+    const focalPx = Number(((preset.focalLengthMm / preset.sensorWidthMm) * w).toFixed(2));
+    setCamera({
+      ...preset,
+      imageWidthPx: w,
+      imageHeightPx: h,
+      focalLengthPx: focalPx,
+      cxPx: Number((w * 0.5).toFixed(1)),
+      cyPx: Number((h * 0.5).toFixed(1)),
+    });
+    setRollingShutter((prev) => ({
+      ...prev,
+      enabled: preset.shutterModel === 'linear_rolling',
+      readoutTimeMs: preset.readoutTimeMs,
+    }));
   };
 
   const handleNext = () => {
@@ -256,17 +387,20 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         proj4: customProj4.trim(),
       });
     }
-    if (step < 4) setStep((s) => (s + 1) as 1 | 2 | 3 | 4);
+    if (step < 5) setStep((s) => (s + 1) as 1 | 2 | 3 | 4 | 5);
   };
 
   const handleComplete = () => {
     if (images.length === 0) return;
     onFinish({
       name: projectName.trim() || 'Untitled Survey',
+      projectDir,
       locationPath: fullPath,
       images,
       crs: selectedCRS,
       unitSystem,
+      camera,
+      rollingShutter,
       template,
       initialStepSelection,
       startImmediately,
@@ -276,8 +410,9 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
   const stepLabels = [
     { num: 1, title: 'Project Info' },
     { num: 2, title: 'Select Images' },
-    { num: 3, title: 'Coordinate System & Units' },
-    { num: 4, title: 'Processing Options' },
+    { num: 3, title: 'Coordinate System' },
+    { num: 4, title: 'Camera & Shutter' },
+    { num: 5, title: 'Processing Options' },
   ];
 
   return (
@@ -288,7 +423,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
           <div>
             <h2 className="text-base font-semibold text-slate-100">New Project Wizard</h2>
             <p className="text-xs text-slate-400">
-              Step {step} of 4 — {stepLabels[step - 1].title}
+              Step {step} of 5 — {stepLabels[step - 1].title}
             </p>
           </div>
           <button
@@ -301,14 +436,14 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         </div>
 
         {/* Step Progress Strip */}
-        <div className="grid grid-cols-4 border-b border-white/8 bg-[#0f141c] text-xs">
+        <div className="grid grid-cols-5 border-b border-white/8 bg-[#0f141c] text-xs">
           {stepLabels.map((s) => {
             const active = s.num === step;
             const done = s.num < step;
             return (
               <div
                 key={s.num}
-                className={`px-4 py-2.5 flex items-center gap-2 border-b-2 transition-colors ${
+                className={`px-3 py-2.5 flex items-center gap-2 border-b-2 transition-colors ${
                   active
                     ? 'border-amber-500 text-slate-100 font-medium'
                     : done
@@ -316,7 +451,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                       : 'border-transparent text-slate-500'
                 }`}
               >
-                <span className="font-mono text-[11px]">
+                <span className="font-mono text-[11px] shrink-0">
                   {done ? <Check className="w-3.5 h-3.5" /> : `0${s.num}`}
                 </span>
                 <span className="truncate">{s.title}</span>
@@ -329,13 +464,13 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         <div className="flex-1 overflow-y-auto p-6">
           {/* STEP 1: Project Name & Location */}
           {step === 1 && (
-            <div className="max-w-xl space-y-5">
+            <div className="max-w-2xl space-y-5">
               <div>
                 <h3 className="text-sm font-semibold text-slate-100 mb-1">
-                  Project Name &amp; Storage Path
+                  Project Name &amp; Storage Folder
                 </h3>
                 <p className="text-xs text-slate-400">
-                  Specify a name and project directory for your TerraMesh deliverables (.las, .slpk, GeoTIFF, JPG+JGW, and .dxf contours).
+                  Each project creates a dedicated workspace folder containing the project file and subfolders for tie points, dense point cloud, 3D mesh, DSM, orthomosaic, and contours.
                 </p>
               </div>
 
@@ -365,12 +500,32 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
                         className="w-full pl-9 pr-3 py-2 rounded-md bg-[#0d1117] border border-white/12 font-mono text-slate-200 focus:outline-none focus:border-amber-500"
                       />
                     </div>
+                    {isDesktop && (
+                      <button
+                        type="button"
+                        onClick={handleBrowseFolder}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md bg-[#1f2937] hover:bg-[#2a384c] text-slate-100 font-medium shrink-0 transition-colors"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                        Browse...
+                      </button>
+                    )}
                   </div>
                 </div>
 
-                <div className="p-3.5 rounded-md bg-[#0d1117] border border-white/8 font-mono text-[11px] text-slate-400">
-                  <div className="text-slate-500 font-sans mb-1">Project File Path</div>
-                  <div className="text-slate-200 break-all">{fullPath}</div>
+                <div className="p-3.5 rounded-md bg-[#0d1117] border border-white/8 font-mono text-[11px] text-slate-400 space-y-2">
+                  <div>
+                    <div className="text-slate-500 font-sans mb-0.5">Project Workspace File</div>
+                    <div className="text-slate-100 break-all">{fullPath}</div>
+                  </div>
+                  <div className="pt-2 border-t border-white/8 text-[10px] text-slate-400 space-y-0.5">
+                    <div className="text-slate-500 font-sans mb-1">Generated Folder Structure</div>
+                    <div className="text-teal-300">{projectDir}{sep}</div>
+                    <div className="pl-3">├── {safeFolder}.tmproj <span className="text-slate-500">(project workspace &amp; settings)</span></div>
+                    <div className="pl-3">├── 1_initial{sep} <span className="text-slate-500">(tie points, camera calibration &amp; tracks)</span></div>
+                    <div className="pl-3">├── 2_densification{sep} <span className="text-slate-500">(dense point cloud, disabled mask &amp; 3D mesh)</span></div>
+                    <div className="pl-3">└── 3_dsm_ortho{sep} <span className="text-slate-500">(DSM elevation grid, orthomosaic &amp; contours)</span></div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -662,8 +817,264 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
             </div>
           )}
 
-          {/* STEP 4: Processing Template & 3-Step Run Selection */}
+          {/* STEP 4: Camera Calibration & Rolling Shutter */}
           {step === 4 && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-100 mb-1">
+                    Camera Calibration &amp; Rolling Shutter Model
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Verify the detected drone camera optics, lens distortion priors, and shutter readout model before Step 1 bundle adjustment.
+                  </p>
+                </div>
+                {images[0] && (
+                  <div className="px-2.5 py-1 rounded bg-[#0d1117] border border-white/10 text-[11px] font-mono text-teal-300">
+                    EXIF: {images[0].cameraModel} · {images[0].width}×{images[0].height}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                {/* Left Card: Camera Optics & Brown-Conrady Distortion */}
+                <div className="p-4 rounded-lg bg-[#0d1117] border border-white/10 space-y-3.5">
+                  <div className="flex items-center gap-2 font-semibold text-slate-100">
+                    <Camera className="w-4 h-4 text-amber-400" />
+                    Camera Interior Orientation
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      Drone Camera Model Preset
+                    </label>
+                    <select
+                      value={camera.id}
+                      onChange={(e) => handleSelectCameraPreset(e.target.value)}
+                      className="w-full px-3 py-2 rounded bg-[#141a23] border border-white/12 text-slate-100 focus:outline-none focus:border-amber-500"
+                    >
+                      {CAMERA_PRESETS.map((preset) => (
+                        <option key={preset.id} value={preset.id}>
+                          {preset.name} ({preset.shutterModel === 'global' ? 'Global' : 'Rolling'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 font-mono tabular-nums">
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Focal Length (mm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        value={camera.focalLengthMm}
+                        onChange={(e) => {
+                          const fMm = parseFloat(e.target.value);
+                          if (!Number.isFinite(fMm) || fMm <= 0) return;
+                          setCameraUserEdited(true);
+                          setCamera((prev) => ({
+                            ...prev,
+                            focalLengthMm: fMm,
+                            focalLengthPx: Number(((fMm / prev.sensorWidthMm) * prev.imageWidthPx).toFixed(2)),
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Sensor Width (mm)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={camera.sensorWidthMm}
+                        onChange={(e) => {
+                          const sw = parseFloat(e.target.value);
+                          if (!Number.isFinite(sw) || sw <= 1) return;
+                          setCameraUserEdited(true);
+                          setCamera((prev) => ({
+                            ...prev,
+                            sensorWidthMm: sw,
+                            focalLengthPx: Number(((prev.focalLengthMm / sw) * prev.imageWidthPx).toFixed(2)),
+                          }));
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="pt-1 border-t border-white/8">
+                    <div className="text-[11px] text-slate-400 mb-2">
+                      Initial Brown-Conrady Distortion Priors (refined during Step 1)
+                    </div>
+                    <div className="grid grid-cols-5 gap-1.5 font-mono text-[11px] tabular-nums">
+                      {(
+                        [
+                          { key: 'r1', label: 'R1' },
+                          { key: 'r2', label: 'R2' },
+                          { key: 'r3', label: 'R3' },
+                          { key: 't1', label: 'T1' },
+                          { key: 't2', label: 'T2' },
+                        ] as const
+                      ).map((coeff) => (
+                        <div key={coeff.key}>
+                          <label className="block text-[10px] text-slate-500 mb-0.5">{coeff.label}</label>
+                          <input
+                            type="number"
+                            step="0.001"
+                            value={camera[coeff.key]}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (!Number.isFinite(v)) return;
+                              setCameraUserEdited(true);
+                              setCamera((prev) => ({ ...prev, [coeff.key]: v }));
+                            }}
+                            className="w-full px-1.5 py-1 rounded bg-[#141a23] border border-white/10 text-slate-200"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right Card: Shutter Model & Linear Rolling Shutter Compensation */}
+                <div className="p-4 rounded-lg bg-[#0d1117] border border-white/10 space-y-3.5">
+                  <div className="flex items-center justify-between">
+                    <div className="font-semibold text-slate-100">
+                      Shutter Model &amp; Rolling Shutter
+                    </div>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={rollingShutter.enabled}
+                        onChange={(e) => {
+                          setCameraUserEdited(true);
+                          const enabled = e.target.checked;
+                          setRollingShutter((prev) => ({ ...prev, enabled }));
+                          setCamera((prev) => ({
+                            ...prev,
+                            shutterModel: enabled ? 'linear_rolling' : 'global',
+                          }));
+                        }}
+                        className="accent-amber-500"
+                      />
+                      Enable Linear RS
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCameraUserEdited(true);
+                        setCamera((prev) => ({ ...prev, shutterModel: 'global', readoutTimeMs: 0.5 }));
+                        setRollingShutter((prev) => ({ ...prev, enabled: false, readoutTimeMs: 0.5 }));
+                      }}
+                      className={`px-3 py-2 rounded border text-left transition-colors ${
+                        camera.shutterModel === 'global'
+                          ? 'border-teal-500 bg-teal-500/15 text-teal-200'
+                          : 'border-white/10 bg-[#141a23] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="font-medium">Global Mechanical</div>
+                      <div className="text-[10px] opacity-80">M3E, P1, P4 RTK</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCameraUserEdited(true);
+                        const nextMs = camera.readoutTimeMs > 2 ? camera.readoutTimeMs : 22.4;
+                        setCamera((prev) => ({ ...prev, shutterModel: 'linear_rolling', readoutTimeMs: nextMs }));
+                        setRollingShutter((prev) => ({ ...prev, enabled: true, readoutTimeMs: nextMs }));
+                      }}
+                      className={`px-3 py-2 rounded border text-left transition-colors ${
+                        camera.shutterModel === 'linear_rolling'
+                          ? 'border-amber-500 bg-amber-500/15 text-amber-200'
+                          : 'border-white/10 bg-[#141a23] text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="font-medium">Linear Rolling Shutter</div>
+                      <div className="text-[10px] opacity-80">Electronic CMOS sensors</div>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Readout (ms)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        max="80"
+                        value={rollingShutter.readoutTimeMs}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (!Number.isFinite(v) || v < 0) return;
+                          setCameraUserEdited(true);
+                          setRollingShutter((prev) => ({ ...prev, readoutTimeMs: v }));
+                          setCamera((prev) => ({ ...prev, readoutTimeMs: v }));
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Speed (m/s)
+                      </label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        max="30"
+                        value={rollingShutter.droneSpeedMs}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (!Number.isFinite(v) || v < 0) return;
+                          setCameraUserEdited(true);
+                          setRollingShutter((prev) => ({ ...prev, droneSpeedMs: v }));
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-sans text-[11px] text-slate-400 mb-1">
+                        Heading (°)
+                      </label>
+                      <input
+                        type="number"
+                        step="5"
+                        value={rollingShutter.flightHeadingDeg}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (!Number.isFinite(v)) return;
+                          setCameraUserEdited(true);
+                          setRollingShutter((prev) => ({ ...prev, flightHeadingDeg: v }));
+                        }}
+                        className="w-full px-2 py-1.5 rounded bg-[#141a23] border border-white/10 text-slate-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded bg-[#141a23] border border-white/8 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">Est. Frame-Edge Scanline Skew</span>
+                    <span className="font-mono text-amber-300 tabular-nums">
+                      {rollingShutter.enabled
+                        ? `${Math.hypot(rsEdgePreview.duPx, rsEdgePreview.dvPx).toFixed(2)} px (compensated)`
+                        : '0.00 px (Global Shutter)'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 5: Processing Template & 3-Step Run Selection */}
+          {step === 5 && (
             <div className="space-y-5">
               <div>
                 <h3 className="text-sm font-semibold text-slate-100 mb-1">
@@ -788,7 +1199,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
         <div className="px-6 py-4 border-t border-white/8 bg-[#11161f] flex items-center justify-between">
           <div className="text-xs font-mono text-slate-400 tabular-nums">
             {images.length > 0
-              ? `${images.length} ${images.length === 1 ? 'image' : 'images'} · ${selectedCRS.epsg}`
+              ? `${images.length} ${images.length === 1 ? 'image' : 'images'} · ${selectedCRS.epsg} · ${camera.shutterModel === 'linear_rolling' ? 'Rolling Shutter' : 'Global Shutter'}`
               : step === 2
                 ? 'Select at least 1 drone image to continue'
                 : selectedCRS.epsg}
@@ -798,7 +1209,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
             {step > 1 ? (
               <button
                 type="button"
-                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3 | 4)}
+                onClick={() => setStep((s) => (s - 1) as 1 | 2 | 3 | 4 | 5)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#1c2432] hover:bg-[#253042] text-xs font-medium text-slate-200 transition-colors"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
@@ -814,7 +1225,7 @@ export const NewProjectWizard: React.FC<NewProjectWizardProps> = ({ onCancel, on
               </button>
             )}
 
-            {step < 4 ? (
+            {step < 5 ? (
               <button
                 type="button"
                 onClick={handleNext}

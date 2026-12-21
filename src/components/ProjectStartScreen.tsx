@@ -18,6 +18,7 @@ interface ProjectStartScreenProps {
   onStartNewProject: () => void;
   onOpenRecentProject: (project: ProjectSummary) => void;
   onOpenProjectFile: (file: File) => void;
+  onOpenDesktopProject?: () => void;
   onDeleteRecentProject: (id: string) => void;
 }
 
@@ -28,9 +29,21 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
   onStartNewProject,
   onOpenRecentProject,
   onOpenProjectFile,
+  onOpenDesktopProject,
   onDeleteRecentProject,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const isDesktop = Boolean(
+    (window as Window & { terrameshDesktop?: { isDesktop?: boolean } }).terrameshDesktop?.isDesktop
+  );
+
+  const handleOpenClick = () => {
+    if (isDesktop && onOpenDesktopProject) {
+      onOpenDesktopProject();
+    } else {
+      fileInputRef.current?.click();
+    }
+  };
 
   return (
     <div className="flex flex-col w-screen h-screen bg-[#0d1117] text-slate-100 overflow-hidden">
@@ -88,14 +101,14 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                   <Plus className="w-4 h-4 text-amber-400" />
                 </div>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Import drone imagery, detect EXIF GPS &amp; camera optics, choose US State Plane or Custom CRS &amp; units, and run 3-step processing.
+                  Import drone imagery, detect EXIF GPS &amp; camera optics, configure rolling shutter &amp; CRS, and run 3-step processing.
                 </p>
               </button>
 
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".tmproj,.json"
+                accept=".tmproj,.zip,.json"
                 onChange={(e) => {
                   const file = e.target.files?.[0];
                   if (file) {
@@ -106,7 +119,7 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                 className="hidden"
               />
               <button
-                onClick={() => fileInputRef.current?.click()}
+                onClick={handleOpenClick}
                 className="w-full text-left p-5 rounded-lg border border-white/10 bg-[#141a23] hover:bg-[#1a2230] transition-colors"
               >
                 <div className="flex items-center justify-between mb-1.5">
@@ -116,7 +129,7 @@ export const ProjectStartScreen: React.FC<ProjectStartScreenProps> = ({
                   <FolderOpen className="w-4 h-4 text-teal-400" />
                 </div>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Browse for an existing <span className="font-mono text-slate-300">.tmproj</span> project file on disk to resume GCP marking, measurements, or exports.
+                  Open an existing <span className="font-mono text-slate-300">.tmproj</span> project workspace with its saved point cloud, 3D mesh, DSM, orthomosaic, contours, and GCPs.
                 </p>
               </button>
               {openError && (
